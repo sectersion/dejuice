@@ -13,9 +13,7 @@ time.sleep(1)
 subprocess.Popen(["x11vnc", "-display", ":1", "-nopw", "-forever", "-shared"])
 time.sleep(1)
 
-# 3. Start Fluxbox and xterm
-subprocess.Popen(["/usr/bin/fluxbox"], env=env)
-time.sleep(1)
+# 3 start xterm
 subprocess.Popen(["/usr/bin/xterm"], env=env)
 
 # Keep container alive
