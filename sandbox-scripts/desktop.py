@@ -1,9 +1,16 @@
-"""JuiceMind graphics-container desktop bootstrap (v5).
+"""JuiceMind graphics-container desktop bootstrap (v6).
 
-v4 failure: new `fluxbox -rc /tmp/fb/init` said "Couldn't connect to XServer:1"
-even though xdpyinfo proves :1 works (X.Org 1.21.1.4, socket /tmp/.X11-unix/X1).
-Likely cause: pkill -> immediate restart races lock / XAUTHORITY, or stale
-fluxbox lock. v5: verify X first, longer wait, capture fluxbox stderr to file.
+Root causes confirmed from live bwrap line:
+- `--ro-bind /root/.fluxbox/apps-maximized /root/.fluxbox/apps`
+- `--ro-bind /root/.fluxbox/init /root/.fluxbox/init`
+Both are read-only bind-mounts -> EROFS / "Device or resource busy" forever.
+Fix stays: `fluxbox -rc /tmp/fb/init` (tmpfs, writable).
+
+v6 changes vs v5:
+- no `ss` (not installed, killed probe), no pkill race guesswork
+- verify X with xdpyinfo before AND after pkill
+- 3s wait, log fluxbox stderr to /tmp/fb/fluxbox.log
+- single-run desktop: rc + menu + xterm + keepalive
 """
 import os
 import subprocess
@@ -41,8 +48,6 @@ session.screen0.defaultDeco: NORMAL
 session.screen0.focusModel: ClickToFocus
 session.screen0.autoRaise: false
 session.screen0.fullMaximization: False
-session.screen0.maxDisableMove: false
-session.screen0.maxDisableResize: false
 session.screen0.workspaces: 4
 session.screen0.toolbar.visible: true
 session.screen0.toolbar.enabled: true
@@ -60,18 +65,16 @@ session.keyFile: /tmp/fb/keys
     run(["pgrep", "-a", "fluxbox"])
     run(["pkill", "fluxbox"])
     time.sleep(3)
-    run(["pgrep", "-a", "fluxbox"])
     run(["xdpyinfo"])
     log = open("/tmp/fb/fluxbox.log", "w")
-    p = subprocess.Popen(["fluxbox", "-rc", os.path.join(FB, "init"),
-                          "-display", DISPLAY], env=env, stdout=log, stderr=subprocess.STDOUT)
+    subprocess.Popen(["fluxbox", "-rc", os.path.join(FB, "init"),
+                      "-display", DISPLAY], env=env, stdout=log, stderr=subprocess.STDOUT)
     time.sleep(3)
-    print("fluxbox poll:", p.poll())
     run(["pgrep", "-a", "fluxbox"])
     run(["cat", "/tmp/fb/fluxbox.log"])
     run(["xsetroot", "-solid", "#2e6b9e"])
     subprocess.Popen(["xterm"], env=env)
-    print("desktop v5 up")
+    print("desktop v6 up")
     while True:
         time.sleep(10)
 
