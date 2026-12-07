@@ -5,9 +5,10 @@
 - Response 101, subprotocol binary, permessage-deflate
 - Ticket is short-lived from codeRun.mintTicket, single use
 
-## Frames observed
-- client to server: type TERMINAL_RESIZE action resize cols 72 rows 32
-- server to client: type TERMINAL_MESSAGE message hello world output
+## Modes
+- language=python filename=main.py -> runs python file on connect
+- language=shell_runner -> raw shell, prompt ~/JuiceMind/project, same TERMINAL_DATA / TERMINAL_MESSAGE framing
+- both use same mintTicket + code-runner host, only query params differ
 
 ## Hypothesis
 - Terminal is pty over WS using JSON frames with type field
