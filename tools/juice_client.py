@@ -16,9 +16,14 @@ def trpc_get(base, routes, inputs, token):
     with urllib.request.urlopen(req) as r:
         return json.load(r)
 
-def trpc_post(base, route, payloads, token):
-    url = base + "/" + route + "?batch=1"
-    data = json.dumps({str(i): p for i, p in enumerate(payloads)}).encode()
-    req = urllib.request.Request(url, data=data, headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req) as r:
-        return json.load(r)
+def mint_ticket(ide_id, token):
+    return trpc_post(IDE, "codeRun.mintTicket", [{"ideId": ide_id}], token)
+
+def build_runner_url(language, filename, project_id, ticket):
+    q = urllib.parse.urlencode({"language": language, "filename": filename, "projectId": project_id, "maximizeWindows": "true", "ticket": ticket})
+    return "wss://code-runner.juicemind.com/?" + q
+
+# WS protocol (from captures):
+# - send {"type":"TERMINAL_RESIZE","action":"resize","cols":72,"rows":32}
+# - send stdin as {"type":"TERMINAL_DATA","data": char} per keystroke, "\r" for Enter
+# - recv {"type":"TERMINAL_MESSAGE","message": chunk} -> append to output
