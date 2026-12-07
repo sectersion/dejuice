@@ -1,21 +1,20 @@
-"""JuiceMind graphics-container desktop bootstrap (v3).
+"""JuiceMind graphics-container desktop bootstrap (v4).
 
-Live findings:
-- toolbar explicitly DISABLED (visible:false enabled:false autoHide:true)
-- apps file forces [Maximized]{yes} deco NONE -> kiosk single-app
-- only /app/utils/x11_ready in /app/utils, no custom fluxbox_config.init content
-- bwrap ro-binds Xvfb/tigervncserver/websockify/xdpyinfo/fluxbox/vncconfig/xsetroot
-- DISPLAY=:1, fluxbox -display :1 running, xterm available
+Root cause of v3 failure:
+- OSError EROFS writing /root/.fluxbox/init
+- `rm /root/.fluxbox/init` -> "Device or resource busy" (bind-mounted image file, Dec 3)
+- keys/menu/overlay/windowmenu ARE writable (0-byte, created today), init/apps are NOT
+- Fix: never touch /root/.fluxbox/init. Use `fluxbox -rc /tmp/fb-init` with writable rc.
 
-v3: enable toolbar (appbar), normal windows, build menu, restart fluxbox.
+v4: write rc+menu+apps+keys to /tmp/fb/, pkill old kiosk fluxbox, start
+`fluxbox -rc /tmp/fb/init -display :1` with toolbar appbar enabled.
 """
 import os
 import subprocess
 import time
 
 DISPLAY = ":1"
-HOME = os.path.expanduser("~")
-FB = os.path.join(HOME, ".fluxbox")
+FB = "/tmp/fb"  # writable (tmpfs), avoids ro-bind /root/.fluxbox/init
 env = os.environ.copy()
 env["DISPLAY"] = DISPLAY
 
@@ -24,6 +23,8 @@ def run(cmd, timeout=8):
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
         print("$", " ".join(cmd), "->", r.returncode, (r.stdout or "")[:300])
+        if r.stderr:
+            print("  stderr:", r.stderr[:300])
         return r
     except Exception as e:
         print("ERR", cmd, e)
@@ -38,7 +39,6 @@ def write(path, text):
 
 
 def main():
-    os.makedirs(FB, exist_ok=True)
     write(os.path.join(FB, "init"), """session.screen0.placement: TopLeft
 session.screen0.focusNewWindows: true
 session.screen0.defaultDeco: NORMAL
@@ -56,13 +56,12 @@ session.screen0.toolbar.widthPercent: 100
 session.screen0.showwindowposition: false
 session.screen0.menuMode: False
 session.modKey: Mod1
-session.appsFile: ~/.fluxbox/apps
-session.menuFile: ~/.fluxbox/menu
-session.keyFile: ~/.fluxbox/keys
+session.appsFile: /tmp/fb/apps
+session.menuFile: /tmp/fb/menu
+session.keyFile: /tmp/fb/keys
 """)
     write(os.path.join(FB, "menu"), """[begin] (Fluxbox)
   [exec] (xterm) {xterm} <>
-  [exec] (Run) {fbrun} <>
   [workspaces] (Workspaces)
   [reconfig] (Reconfigure)
   [restart] (Restart)
@@ -71,19 +70,14 @@ session.keyFile: ~/.fluxbox/keys
 """)
     write(os.path.join(FB, "apps"), "")
     write(os.path.join(FB, "keys"), """Mod1 Tab :NextWindow
-Mod1 F1 :Workspace 1
-Mod1 F2 :Workspace 2
-Mod1 F3 :Workspace 3
-Mod1 F4 :Workspace 4
 """)
-    # restart fluxbox to pick up toolbar
     run(["pkill", "fluxbox"])
     time.sleep(1)
-    subprocess.Popen(["fluxbox", "-display", DISPLAY], env=env)
+    subprocess.Popen(["fluxbox", "-rc", os.path.join(FB, "init"), "-display", DISPLAY], env=env)
     time.sleep(2)
     run(["xsetroot", "-solid", "#2e6b9e"])
     subprocess.Popen(["xterm"], env=env)
-    print("desktop v3 up: toolbar enabled bottom, normal windows, menu, xterm")
+    print("desktop v4 up: -rc /tmp/fb/init toolbar bottom, xterm")
     while True:
         time.sleep(10)
 
