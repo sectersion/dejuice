@@ -5,8 +5,10 @@ wss://code-runner-graphics.juicemind.com/
 query: language, filename, projectId, maximizeWindows=true, enableGraphics=true, ticket=<mintTicket-JWT>
 
 ## Protocol
-- client to server: VNC_DATA with base64 data frames, plus TERMINAL_RESIZE cols rows
-- VNC payload is base64, likely RFB / noVNC clipboard or input events
+- client to server: VNC_DATA with base64 RFB, plus TERMINAL_RESIZE cols rows
+- pointer: 6 bytes 05 mask xhi xlo yhi ylo, mask 00 move 01 left-down
+- example down at 339,487 is BQABUwHn, up is same coords with mask 00
+- key events expected as 04 down pad keysym (8 bytes), not yet captured
 - separate host from code-runner, same ticket flow via codeRun.mintTicket
 
 ## Notes
