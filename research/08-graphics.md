@@ -13,5 +13,5 @@ query: language, filename, projectId, maximizeWindows=true, enableGraphics=true,
 
 ## Notes
 - turtle and javaswing need enableGraphics=true path, plain code-runner has no display
-- next: decode one VNC_DATA payload, check if raw RFB or JSON-wrapped input
-- do not commit tickets or projectIds
+- shell_runner baseline has no DISPLAY, no Xvfb, no vnc processes, graphicsMode false in runconf
+- graphics container is separate host code-runner-graphics, must inspect from inside graphics run
