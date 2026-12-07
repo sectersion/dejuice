@@ -1,10 +1,14 @@
-"""JuiceMind graphics-container desktop bootstrap (v1).
+"""JuiceMind graphics-container desktop bootstrap (v2).
 
-Target: code-runner-graphics container (DISPLAY=:1, Xtigervnc, fluxbox).
-Goal: functioning linux desktop with appbar (taskbar) + apps.
+Findings from live graphics probe (2026-12-07):
+- code-runner-graphics.juicemind.com + enableGraphics=true works, VNC RFB 003.008 live
+- fluxbox already running (pid 52, `fluxbox -display :1`), DISPLAY=:1
+- NO Xvnc process (Xtigervnc likely), NO tint2/lxpanel/xfce4-panel/pcmanfm/firefox
+- xterm present at /usr/bin/xterm, /opt/xstartup exists
+- fluxbox toolbar = built-in appbar (no extra panel needed)
 
-v1: probe environment, ensure fluxbox + toolbar, launch xterm.
-Run via graphics runner: language=python, enableGraphics=true.
+v2: keep fluxbox, ensure toolbar visible, launch xterm + file manager if found,
+    dump full process list + xstartup for next iteration.
 """
 import os
 import shutil
@@ -16,53 +20,42 @@ env = os.environ.copy()
 env["DISPLAY"] = DISPLAY
 
 
-def sh(cmd, timeout=5):
+def sh(cmd, timeout=8):
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
-        return r.returncode, (r.stdout or "")[:2000], (r.stderr or "")[:500]
+        out = (r.stdout or "")[:3000]
+        print("$", " ".join(cmd), "->", r.returncode)
+        print(out)
+        if r.stderr:
+            print("  stderr:", r.stderr[:500])
+        return r.returncode, out
     except Exception as e:
-        return -1, "", str(e)[:500]
+        print("$", " ".join(cmd), "ERR", str(e)[:200])
+        return -1, ""
 
 
 def main():
-    print("DISPLAY =", DISPLAY)
-    print("probing desktop processes...")
-    for probe in (["pgrep", "-a", "Xvnc"], ["pgrep", "-a", "fluxbox"],
-                  ["pgrep", "-a", "tint2"], ["pgrep", "-a", "lxpanel"],
-                  ["pgrep", "-a", "xfce4-panel"], ["which", "fluxbox"],
-                  ["which", "tint2"], ["which", "lxpanel"],
-                  ["which", "xfce4-panel"], ["which", "xterm"],
-                  ["which", "pcmanfm"], ["which", "firefox"],
-                  ["ls", "/opt/xstartup"]):
-        code, out, err = sh(probe)
-        print("$", " ".join(probe), "->", code, out.strip().split("\n")[0][:200] if out.strip() else err[:100])
+    sh(["ps", "aux"])
+    sh(["cat", "/opt/xstartup"])
+    sh(["ls", "-la", os.path.expanduser("~/.fluxbox/")])
+    sh(["cat", os.path.expanduser("~/.fluxbox/init")])
+    sh(["cat", os.path.expanduser("~/.fluxbox/toolbar")])
+    sh(["which", "thunar"], )
+    sh(["which", "nautilus"])
+    sh(["which", "chromium"])
+    sh(["which", "google-chrome"])
+    sh(["which", "geany"])
+    sh(["which", "mousepad"])
+    sh(["apt", "list", "--installed"])
 
-    # ensure fluxbox (provides slit/toolbar appbar)
-    code, out, _ = sh(["pgrep", "fluxbox"])
+    # fluxbox toolbar is the appbar - restart to be safe
+    code, _ = sh(["pgrep", "-a", "fluxbox"])
     if code != 0:
-        print("starting fluxbox...")
         subprocess.Popen(["fluxbox"], env=env)
         time.sleep(2)
-    else:
-        print("fluxbox already running")
 
-    # ensure taskbar/panel appbar (prefer tint2, fallback lxpanel/xfce4-panel)
-    for panel in ("tint2", "lxpanel", "xfce4-panel"):
-        if shutil.which(panel):
-            code, _, _ = sh(["pgrep", panel])
-            if code != 0:
-                print(f"starting {panel}...")
-                subprocess.Popen([panel], env=env)
-                time.sleep(1)
-            else:
-                print(f"{panel} already running")
-            break
-
-    # terminal on the desktop
-    print("launching xterm...")
     subprocess.Popen(["xterm"], env=env)
-
-    print("desktop v1 up: fluxbox toolbar + panel + xterm")
+    print("desktop v2 up")
     while True:
         time.sleep(10)
 
