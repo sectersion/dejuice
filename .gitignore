@@ -1,0 +1,5 @@
+*.har
+cookies.txt
+tokens*
+.env
+
