@@ -5,8 +5,10 @@ directory baked in as a NUL-terminated string, and we overwrite it in place
 with a shorter path.  If the replacement is longer than the original we
 corrupt the bytes after it; if it is not NUL-terminated the binary reads
 past it; if the path occurs twice and we only fix one, the WM still looks
-in the read-only /usr.  Check all of that, on a synthetic file and on the
-real binary when the tarball is around.
+in the read-only /usr.  xfce4-panel has the same problem with eight paths
+(its plugin directories, the migrate binary, the wrapper).  Check all of
+that, on synthetic files and on the real binaries when the tarball is
+around.
 
   1. NEW_PATH fits inside OLD_PATH and is NUL-terminated.
   2. Patching a synthetic file replaces every copy and changes no length.
@@ -14,6 +16,10 @@ real binary when the tarball is around.
   4. No int literal may reach subprocess args -- Popen needs str.
   5. spawn_env really spawns -- it used to hand Popen the env keyword twice
      and die with TypeError, which is only visible when the code runs.
+  6. Every panel replacement fits in the literal it replaces.
+  7. Patching a synthetic file with all eight literals replaces them all.
+  8. The same patch on the real xfce4-panel leaves an intact ELF.
+  9. The panel profile and the menu spec are well-formed XML.
 
 Run: python sandbox-scripts/check_xfce.py
 """
@@ -21,9 +27,11 @@ import ast
 import importlib.util
 import io
 import pathlib
+import subprocess
 import sys
 import tarfile
 import tempfile
+import xml.etree.ElementTree as ET
 
 HERE = pathlib.Path(__file__).parent
 spec = importlib.util.spec_from_file_location("xfce", HERE / "xfce.py")
@@ -48,6 +56,38 @@ def deb_member(data, name):
                 return tf.extractfile(name).read()
         off += 60 + size + (size % 2)
     raise KeyError(name)
+
+
+def deb_member_zst(deb_bytes, name):
+    """Same, for the zstd payloads python's tarfile cannot read.
+
+    node has had zstd in zlib since v22; the repo already needs node for the
+    API tooling, so use the extractor we already have.
+    """
+    script = HERE.parent / ".work" / "debextract.js"
+    if not script.exists():
+        raise FileNotFoundError("no .work/debextract.js")
+    out = pathlib.Path(tempfile.mkdtemp())
+    with tempfile.NamedTemporaryFile(suffix=".deb", delete=False) as fh:
+        fh.write(deb_bytes)
+        deb_path = fh.name
+    subprocess.run(["node", str(script), deb_path, str(out), name],
+                   check=True, capture_output=True)
+    return (out / name).read_bytes()
+
+
+def tarball_deb(name_fragment):
+    """The .deb whose name contains the fragment, from the local tarball."""
+    tarball = HERE.parent / ".work" / "xfce-debs.tar.gz"
+    if not tarball.exists():
+        return None
+    with tarfile.open(tarball) as tf:
+        debname = next((m.name for m in tf.getmembers()
+                        if m.name.endswith(".deb")
+                        and name_fragment in m.name), None)
+        if debname is None:
+            return None
+        return tf.extractfile(debname).read()
 
 
 # 1. the replacement must fit and terminate
@@ -84,36 +124,33 @@ with tempfile.TemporaryDirectory() as tmp:
         errors.append("patch did not copy the defaults file")
 
 # 3. the same patch on the real binary, when we have the tarball
-TARBALL = HERE.parent / ".work" / "xfce-debs.tar.gz"
-if TARBALL.exists():
-    try:
-        with tarfile.open(TARBALL) as tf:
-            debname = next((m.name for m in tf.getmembers()
-                            if m.name.endswith(".deb") and "xfwm4" in m.name), None)
-            deb = tf.extractfile(debname).read()
-        real = deb_member(deb, "./usr/bin/xfwm4")
-    except Exception as e:                        # noqa: BLE001 - report, do not crash
-        errors.append("could not pull xfwm4 out of the tarball: %s" % e)
+try:
+    deb = tarball_deb("xfwm4")
+    if deb is None:
+        print("note: no xfwm4 deb in the tarball -- skipped the real-binary check")
     else:
-        with tempfile.TemporaryDirectory() as tmp:
-            binary = pathlib.Path(tmp) / "xfwm4"
-            binary.write_bytes(real)
-            stub = pathlib.Path(tmp) / "defaults"
-            stub.write_bytes(b"stub")
-            n = xfce.patch_defaults_path(binary=str(binary), src=str(stub),
-                                          defaults_dir=str(pathlib.Path(tmp)))
-            blob = binary.read_bytes()
-            if blob[:4] != b"\x7fELF":
-                errors.append("patched binary is not an ELF any more")
-            if xfce.OLD_PATH in blob:
-                errors.append("real binary still contains the old path")
-            if xfce.NEW_PATH[:-1] not in blob:
-                errors.append("real binary does not contain the new path")
-            if n < 1:
-                errors.append("real binary had no copy of the path to patch")
-            print("real xfwm4: patched %d occurrence(s), %d bytes" % (n, len(blob)))
-else:
-    print("note: %s not present -- skipped the real-binary check" % TARBALL)
+        real = deb_member(deb, "./usr/bin/xfwm4")
+except Exception as e:                        # noqa: BLE001 - report, do not crash
+    errors.append("could not pull xfwm4 out of the tarball: %s" % e)
+    real = None
+if real is not None:
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = pathlib.Path(tmp) / "xfwm4"
+        binary.write_bytes(real)
+        stub = pathlib.Path(tmp) / "defaults"
+        stub.write_bytes(b"stub")
+        n = xfce.patch_defaults_path(binary=str(binary), src=str(stub),
+                                      defaults_dir=str(pathlib.Path(tmp)))
+        blob = binary.read_bytes()
+        if blob[:4] != b"\x7fELF":
+            errors.append("patched binary is not an ELF any more")
+        if xfce.OLD_PATH in blob:
+            errors.append("real binary still contains the old path")
+        if xfce.NEW_PATH[:-1] not in blob:
+            errors.append("real binary does not contain the new path")
+        if n < 1:
+            errors.append("real binary had no copy of the path to patch")
+        print("real xfwm4: patched %d occurrence(s), %d bytes" % (n, len(blob)))
 
 # 4. no int literals in subprocess arguments
 tree = ast.parse((HERE / "xfce.py").read_text(encoding="utf-8"))
@@ -141,9 +178,103 @@ try:
 except Exception as e:                                # noqa: BLE001 - report it
     errors.append("spawn_env raised %s: %s" % (type(e).__name__, e))
 
+# 6. every panel replacement has to fit in the literal it replaces
+seen = set()
+for old, new in xfce.PANEL_PATHS:
+    if len(new) > len(old):
+        errors.append("panel replacement %r does not fit in %r" % (new, old))
+    if old in seen:
+        errors.append("panel path %r listed twice" % old)
+    seen.add(old)
+
+# 7. patch_panel_paths on a synthetic file holding all eight literals
+with tempfile.TemporaryDirectory() as tmp:
+    fake = pathlib.Path(tmp) / "panel"
+    blob = bytearray(b"\x7fELF" + b"\x00" * 16)
+    for old, _new in xfce.PANEL_PATHS:
+        blob += old + b"\x00"
+    original = len(blob)
+    fake.write_bytes(bytes(blob))
+    n = xfce.patch_panel_paths(binary=str(fake))
+    out = fake.read_bytes()
+    if n != len(xfce.PANEL_PATHS):
+        errors.append("panel patch reported %d replacements, expected %d"
+                      % (n, len(xfce.PANEL_PATHS)))
+    if len(out) != original:
+        errors.append("panel patch changed the file length")
+    if out[:4] != b"\x7fELF":
+        errors.append("panel patch did not leave an ELF header")
+    for old, new in xfce.PANEL_PATHS:
+        if old in out:
+            errors.append("panel patch left %r behind" % old)
+        if new.rstrip(b"\x00") not in out:
+            errors.append("panel patch did not write %r" % new)
+
+# 8. the same patch on the real xfce4-panel
+try:
+    deb = tarball_deb("xfce4-panel")
+    if deb is None:
+        print("note: no xfce4-panel deb in the tarball -- skipped the real check")
+    else:
+        try:
+            real = deb_member(deb, "./usr/bin/xfce4-panel")
+        except Exception:                   # noqa: BLE001 - zstd payload
+            real = deb_member_zst(deb, "usr/bin/xfce4-panel")
+except Exception as e:                        # noqa: BLE001 - report, do not crash
+    errors.append("could not pull xfce4-panel out of the tarball: %s" % e)
+    real = None
+if real is not None:
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = pathlib.Path(tmp) / "xfce4-panel"
+        binary.write_bytes(real)
+        n = xfce.patch_panel_paths(binary=str(binary))
+        blob = binary.read_bytes()
+        if blob[:4] != b"\x7fELF":
+            errors.append("patched panel is not an ELF any more")
+        if len(blob) != len(real):
+            errors.append("panel patch changed the binary length")
+        for old, new in xfce.PANEL_PATHS:
+            if old in blob:
+                errors.append("real panel still contains %r" % old)
+            if new.rstrip(b"\x00") not in blob:
+                errors.append("real panel does not contain %r" % new)
+        if n < len(xfce.PANEL_PATHS):
+            errors.append("real panel: only %d of %d paths patched"
+                          % (n, len(xfce.PANEL_PATHS)))
+        print("real xfce4-panel: patched %d occurrence(s), %d bytes"
+              % (n, len(blob)))
+
+# 9. the profile and the menu spec have to be well-formed
+try:
+    root = ET.fromstring(xfce.PANEL_PROFILE)
+    if root.tag != "channel" or root.get("name") != "xfce4-panel":
+        errors.append("panel profile is not an xfce4-panel channel")
+    names = [p.get("value") for p in root.iter("property")
+             if p.get("name", "").startswith("plugin-")
+             and p.get("type") == "string"]
+    if not names:
+        errors.append("panel profile names no plugins")
+    if "applicationsmenu" not in names:
+        errors.append("panel profile has no Applications Menu")
+    vers = [p.get("value") for p in root.iter("property")
+            if p.get("name") == "configver"]
+    if vers != ["2"]:
+        errors.append("panel profile configver is %r, expected 2 -- the panel "
+                      "would spawn the migrate binary" % vers)
+except ET.ParseError as e:
+    errors.append("panel profile is not valid XML: %s" % e)
+try:
+    menu = ET.fromstring(xfce.MENU_XML)
+    if not [m for m in menu.iter("Menu")]:
+        errors.append("menu spec has no Menu element")
+    if not [c for c in menu.iter("Category")]:
+        errors.append("menu spec includes no category, so it would be empty")
+except ET.ParseError as e:
+    errors.append("menu spec is not valid XML: %s" % e)
+
 if errors:
     print("FAIL")
     for e in errors:
         print("  -", e)
     sys.exit(1)
-print("ok: xfce.py passes 5 static checks")
+print("ok: xfce.py passes 9 static checks")

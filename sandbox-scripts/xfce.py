@@ -1,8 +1,8 @@
 """XFCE 4.16 running fullscreen inside the JuiceMind graphics container.
 
-The image has no XFCE and no network to fetch it, so we ship it: 14 Ubuntu
-debs (xfwm4, xfce4-panel, and the eight runtime libraries the image is
-missing) as one tarball in the project, extracted to /opt/xfce and run with
+The image has no XFCE and no network to fetch it, so we ship it: 27 Ubuntu
+debs (xfwm4, xfce4-panel, and the runtime libraries the image is missing)
+as one tarball in the project, extracted to /opt/xfce and run with
 LD_LIBRARY_PATH.  Nothing is installed -- dpkg-deb -x just unpacks.
 
 Then the nested-X trick from nested.py shows it on the platform's canvas:
@@ -12,11 +12,16 @@ Then the nested-X trick from nested.py shows it on the platform's canvas:
     xfce4-panel           XFCE's panel (the Applications menu)
     vncviewer :1          the nested desktop, as one window on the platform canvas
 
-Two things make this harder than fluxbox:
+Three things make this harder than fluxbox:
 
   * xfwm4 hardcodes PACKAGE_DATADIR/defaults = /usr/share/xfwm4/defaults and
     exits(1) when it is missing.  /usr is a read-only bind in the sandbox, so
     we patch those 15 bytes in the ELF to point at our own prefix.
+  * xfce4-panel hardcodes where its plugins live -- descriptors in
+    /usr/share/xfce4/panel/plugins, modules in
+    /usr/lib/x86_64-linux-gnu/xfce4/panel/plugins -- and spawns
+    /usr/lib/x86_64-linux-gnu/xfce4/panel/migrate.  All of those are in the
+    read-only /usr, so we patch the literals in place as well.
   * xfconfd must own org.xfce.Xfconf on a session bus, or xfwm4's xfconf proxy
     is NULL and the WM aborts.  We run dbus-daemon ourselves and start
     xfconfd by its real path (the dbus service file's Exec is absolute).
@@ -33,6 +38,10 @@ LIBDIR = PREFIX + "/usr/lib/x86_64-linux-gnu"
 TARBALL = "/root/JuiceMind/project/xfce-debs.tar.gz"
 DEFAULTS_SRC = PREFIX + "/usr/share/xfwm4/defaults"
 DEFAULTS_DIR = "/opt/xfwm4"          # where the patched binary looks
+PANEL_BIN = PREFIX + "/usr/bin/xfce4-panel"
+PANEL_LIB = PREFIX + "/pl"           # plugin modules, patched target
+PANEL_DATA = PREFIX + "/pd"          # plugin descriptors, patched target
+CONFIG_HOME = "/tmp/xfce-config"     # xfconf's per-channel store
 NEST_DISPLAY = ":2"
 NEST_PORT = 5902
 GEOMETRY = "1280x728"
@@ -42,10 +51,95 @@ GEOMETRY = "1280x728"
 OLD_PATH = b"/usr/share/xfwm4"
 NEW_PATH = b"/opt/xfwm4\x00"
 
+# Where xfce4-panel looks for its plugins.  The panel scans a directory of
+# *.desktop descriptors and loads each module from a library directory; both
+# are absolute /usr paths in a read-only /usr, so every lookup misses and the
+# panel comes up with no plugins at all -- no Applications menu, no clock.
+# The replacement has to fit in the bytes the original occupied, hence the
+# short /opt/xfce paths.
+PANEL_PATHS = [
+    (b"/usr/share/xfce4/panel/plugins", b"/opt/xfce/pd"),
+    (b"/usr/share/xfce4/panel-plugins", b"/opt/xfce/pdo"),
+    (b"/usr/lib/xfce4/panel/plugins", b"/opt/xfce/pl"),
+    (b"/usr/lib/xfce4/panel-plugins", b"/opt/xfce/plo"),
+    (b"/usr/lib/x86_64-linux-gnu/xfce4/panel/plugins", b"/opt/xfce/pl"),
+    (b"/usr/lib/x86_64-linux-gnu/xfce4/panel-plugins", b"/opt/xfce/plo"),
+    (b"/usr/lib/x86_64-linux-gnu/xfce4/panel/migrate", b"/opt/xfce/migrate"),
+    (b"/usr/lib/x86_64-linux-gnu/xfce4/panel/wrapper", b"/opt/xfce/wrapper"),
+]
+
+# The panel's own configuration, written straight into xfconf's per-channel
+# store.  configver=2 is the current format, so the panel never spawns the
+# migrate binary.  p=12 is the bottom edge (0 none, 1 E, 2 NE, 3 EC, 4 SE,
+# 5 W, 6 NW, 7 WC, 8 SW, 9 NC, 10 SC, 11 N, 12 S).
+PANEL_PROFILE = """<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-panel" version="1.0">
+  <property name="configver" type="int" value="2"/>
+  <property name="panels" type="array">
+    <value type="int" value="1"/>
+    <property name="panel-1" type="empty">
+      <property name="position" type="string" value="p=12;x=0;y=0"/>
+      <property name="length" type="uint" value="100"/>
+      <property name="position-locked" type="bool" value="true"/>
+      <property name="icon-size" type="uint" value="16"/>
+      <property name="size" type="uint" value="26"/>
+      <property name="plugin-ids" type="array">
+        <value type="int" value="1"/>
+        <value type="int" value="2"/>
+        <value type="int" value="3"/>
+        <value type="int" value="4"/>
+        <value type="int" value="5"/>
+      </property>
+    </property>
+  </property>
+  <property name="plugins" type="empty">
+    <property name="plugin-1" type="string" value="applicationsmenu"/>
+    <property name="plugin-2" type="string" value="tasklist"/>
+    <property name="plugin-3" type="string" value="separator">
+      <property name="expand" type="bool" value="true"/>
+      <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-4" type="string" value="pager"/>
+    <property name="plugin-5" type="string" value="clock"/>
+  </property>
+</channel>
+"""
+
+# The Applications Menu is a garcon menu tree: it reads a .menu file and the
+# .desktop files it points at.  We write both, because the image has no menu
+# spec and no applications of its own.
+MENU_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<Menu>
+  <Name>Applications</Name>
+  <Include>
+    <Category>TerminalEmulator</Category>
+  </Include>
+  <Include>
+    <Category>System</Category>
+  </Include>
+</Menu>
+"""
+
+APPS = {
+    "juicemind-terminal.desktop": (
+        "Terminal", "Open a terminal in the nested desktop",
+        'xterm -bg "#0d1117" -fg "#c9d1d9" -fa Monospace -fs 11',
+        "TerminalEmulator;"),
+    "juicemind-windows.desktop": (
+        "Window List", "List the windows of the nested desktop",
+        'xterm -hold -e sh -c "wmctrl -l"', "System;"),
+    "juicemind-about.desktop": (
+        "About JuiceMind", "About this nested XFCE desktop",
+        'xmessage -bg "#1f2a36" -fg "#d7e0ea" "JuiceMind nested XFCE desktop"',
+        "System;"),
+}
+
 ENV = dict(os.environ)
 ENV["LD_LIBRARY_PATH"] = LIBDIR + ":" + PREFIX + "/lib/x86_64-linux-gnu"
 ENV["XDG_DATA_DIRS"] = "/usr/share:" + PREFIX + "/usr/share"
 ENV["XDG_CONFIG_DIRS"] = "/etc/xdg:" + PREFIX + "/etc/xdg"
+ENV["XDG_CONFIG_HOME"] = CONFIG_HOME
+ENV["XDG_MENU_PREFIX"] = "applications"
 ENV["XDG_RUNTIME_DIR"] = "/tmp/runtime-JuiceMind"
 ENV["PATH"] = (PREFIX + "/usr/bin:" + LIBDIR + "/xfce4/xfconf:" + ENV["PATH"])
 
@@ -84,6 +178,12 @@ def display_ready(display):
     return subprocess.call(["xdpyinfo", "-display", display],
                            stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL) == 0
+
+
+def write_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        fh.write(text)
 
 
 def unpack_debs():
@@ -128,6 +228,77 @@ def patch_defaults_path(binary=None, src=None, defaults_dir=None):
     return patched
 
 
+def patch_panel_paths(binary=None):
+    """Point xfce4-panel's baked plugin paths at our writable prefix.
+
+    Each literal is replaced where it stands alone (NUL on both sides): a
+    tail-merged string shares its storage with a longer one, and patching it
+    would corrupt that one.  Returns the number of occurrences patched.
+    """
+    binary = binary or PANEL_BIN
+    with open(binary, "rb") as fh:
+        blob = bytearray(fh.read())
+    patched = 0
+    for old, new in sorted(PANEL_PATHS, key=lambda pair: -len(pair[0])):
+        if len(new) > len(old):
+            raise ValueError("replacement for %s does not fit" % old)
+        at = blob.find(old)
+        while at >= 0:
+            alone = (blob[at - 1:at] == b"\0"
+                     and blob[at + len(old):at + len(old) + 1] == b"\0")
+            if not alone:
+                at = blob.find(old, at + 1)
+                continue
+            blob[at:at + len(old)] = new + b"\0" * (len(old) - len(new))
+            patched += 1
+            at = blob.find(old, at + len(old))
+    with open(binary, "wb") as fh:
+        fh.write(bytes(blob))
+    return patched
+
+
+def stage_panel_files():
+    """Put the plugin modules, descriptors and migrate where the panel looks."""
+    links = [
+        (PANEL_LIB, LIBDIR + "/xfce4/panel/plugins"),
+        (PANEL_DATA, PREFIX + "/usr/share/xfce4/panel/plugins"),
+        (PREFIX + "/migrate", LIBDIR + "/xfce4/panel/migrate"),
+    ]
+    for path, target in links:
+        if os.path.islink(path) or os.path.exists(path):
+            continue
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(target, path)
+
+
+def write_panel_profile(path=None):
+    """Install the panel layout into xfconf's per-channel store."""
+    path = path or (CONFIG_HOME + "/xfce4/xfconf/xfce-perchannel-xml/"
+                    "xfce4-panel.xml")
+    write_text(path, PANEL_PROFILE)
+    return path
+
+
+def write_menu():
+    """A menu spec and two applications, so the Applications menu is not empty.
+
+    garcon looks for <XDG_MENU_PREFIX>.menu in the menus/ subdirectory of the
+    XDG config and data dirs; we write all of them, because which one wins
+    depends on the garcon build.
+    """
+    for base in (CONFIG_HOME, PREFIX + "/etc/xdg", PREFIX + "/usr/share"):
+        write_text(base + "/menus/applications.menu", MENU_XML)
+    for name, (title, comment, command, categories) in APPS.items():
+        write_text(PREFIX + "/usr/share/applications/" + name,
+                   "[Desktop Entry]\n"
+                   "Type=Application\n"
+                   "Name=%s\n"
+                   "Comment=%s\n"
+                   "Exec=%s\n"
+                   "Terminal=false\n"
+                   "Categories=%s\n" % (title, comment, command, categories))
+
+
 def start_dbus():
     """A private session bus, so xfconfd can own org.xfce.Xfconf."""
     os.makedirs(ENV["XDG_RUNTIME_DIR"], exist_ok=True)
@@ -145,6 +316,10 @@ def main():
         print("no deb tarball at %s -- upload xfce-debs.tar.gz first" % TARBALL)
         return 1
     patch_defaults_path()
+    print("panel paths patched: %d occurrence(s)" % patch_panel_paths())
+    stage_panel_files()
+    write_panel_profile()
+    write_menu()
 
     start_dbus()
     spawn_env(LIBDIR + "/xfce4/xfconf/xfconfd")
@@ -162,7 +337,7 @@ def main():
         return 1
 
     panel_env = dict(ENV, DISPLAY=NEST_DISPLAY)
-    spawn_env(PREFIX + "/usr/bin/xfce4-panel", env=panel_env)
+    spawn_env(PANEL_BIN, env=panel_env)
 
     # The nested desktop as one window on the platform's display.  The kiosk
     # fluxbox on :1 force-maximizes it, so it fills the canvas exactly.
