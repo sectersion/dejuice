@@ -30,6 +30,7 @@ Three things make this harder than fluxbox:
 Run it as the project's main.py in a graphics container.
 """
 import os
+import re
 import subprocess
 import sys
 import time
@@ -46,6 +47,8 @@ CONFIG_HOME = "/tmp/xfce-config"     # xfconf's per-channel store
 NEST_DISPLAY = ":2"
 NEST_PORT = 5902
 GEOMETRY = "1280x728"
+PROBE_TIMEOUT = 20           # seconds a diagnostic command may take
+PANEL_H = 27                 # the panel's height in pixels
 
 # The path xfwm4 has baked in, and the one we want.  15 bytes fits in place:
 # "/opt/xfwm4\0" is 11 bytes and the leftover becomes a harmless stray string.
@@ -495,6 +498,112 @@ def publish_clipboard(text, display=None):
     return proc
 
 
+def _run(*args):
+    """Run a command, return its output as text ("" if it fails)."""
+    try:
+        proc = subprocess.run(list(args), stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=PROBE_TIMEOUT)
+        return proc.stdout.decode("utf-8", "replace").strip()
+    except Exception as exc:                     # noqa: BLE001 - a probe
+        return "error: %s" % exc
+
+
+def screen_size(display):
+    """The display's screen size as (w, h), from xdpyinfo."""
+    match = re.search(r"dimensions:\s+(\d+)x(\d+)",
+                      _run("xdpyinfo", "-display", display))
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)))
+
+
+def _avg_pixel(display, x, y, w=1, h=1):
+    """The average colour of a crop of a display, as 'r g b'."""
+    size = screen_size(display)
+    if not size:
+        return "no size"
+    if not os.path.exists("/usr/bin/ffmpeg"):
+        return "no ffmpeg"
+    out = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "x11grab",
+         "-video_size", "%dx%d" % size, "-i", display, "-frames:v", "1",
+         "-vf", "crop=%d:%d:%d:%d,scale=1:1" % (w, h, x, y), "-f", "rawvideo",
+         "-pix_fmt", "rgb24", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=PROBE_TIMEOUT)
+    return " ".join(str(b) for b in out.stdout[:3])
+
+
+def diagnose():
+    """Print what the container looks like from the inside.
+
+    The browser's canvas is an RFB client of the platform's display :1; the
+    nested desktop lives on :2, one vncviewer window away.  When the canvas
+    and the container disagree, this is the measurement that says which side
+    is wrong: the panel strip is the panel's own colour when the panel drew.
+    """
+    platform = os.environ.get("DISPLAY", ":1")
+    print("--- what the container sees ---")
+    for display in (platform, NEST_DISPLAY):
+        size = screen_size(display)
+        print("%s %sx%s centre %s | panel strip %s"
+              % (display, size[0] if size else "?", size[1] if size else "?",
+                 _avg_pixel(display, size[0] // 2, size[1] // 2) if size else "?",
+                 _avg_pixel(display, 0, size[1] - PANEL_H, size[0], PANEL_H)
+                 if size else "?"))
+    for line in _run("xwininfo", "-root", "-tree", "-display",
+                     platform).splitlines():
+        if "TigerVNC" in line:
+            print("vncviewer window: %s" % line.strip())
+    print("fluxbox: %s" % _run("grep", "-hE", "rootCommand|fullMaximization|"
+                               "defaultDeco", "/root/.fluxbox/init").replace(
+                                   "\n", " ; "))
+    pointer = [l for l in _run("xmodmap", "-p").splitlines()
+               if l.startswith("pointer")]
+    print("pointer: %s" % (pointer[0] if pointer else "unknown"))
+
+
+def viewer_window():
+    """The id of the vncviewer window on the platform's display."""
+    for line in _run("xwininfo", "-root", "-tree", "-display",
+                     os.environ.get("DISPLAY", ":1")).splitlines():
+        if '"TigerVNC Viewer"' in line:
+            return line.split()[0]
+    return None
+
+
+def fit_to_screen(last):
+    """Resize the vncviewer window (and the nested display) to the screen.
+
+    The browser's canvas decides the screen size: noVNC asks the VNC server
+    to resize its framebuffer to the canvas, so the platform's display
+    shrinks to 795x561 when the IDE's console panel takes half the window.
+    The vncviewer window is bigger than that, so the bottom of the nested
+    desktop -- where XFCE puts the panel -- falls outside the visible area,
+    and the canvas shows nothing but the root colour.
+
+    Resizing the window to the screen makes the viewer resize the nested
+    display as well (RemoteResize is on by default), XFCE moves the panel
+    to the bottom of the new screen, and the whole desktop is visible again.
+
+    Returns the size it settled on, or `last` if the screen did not change.
+    """
+    platform = os.environ.get("DISPLAY", ":1")
+    size = screen_size(platform)
+    if not size or size == last:
+        return last
+    wid = viewer_window()
+    if wid:
+        _run("xdotool", "windowsize", wid, str(size[0]), str(size[1]))
+        _run("xdotool", "windowmove", wid, "0", "0")
+    # Belt and braces: if the viewer did not push the size on to the nested
+    # server, ask the nested server directly.
+    time.sleep(1)
+    if screen_size(NEST_DISPLAY) != size:
+        _run("xrandr", "--fb", "%dx%d" % size, "-d", NEST_DISPLAY)
+    return size
+
+
 def main(after_start=None):
     if not unpack_debs():
         print("no deb tarball at %s -- upload xfce-debs.tar.gz first" % TARBALL)
@@ -571,9 +680,18 @@ def main(after_start=None):
     if after_start is not None:
         after_start()
 
+    # The window has just mapped and the panel needs a moment to paint
+    # itself; measure after that, not before.
+    time.sleep(5)
+    size = fit_to_screen(None)
+    print("nested desktop fitted to the %sx%s screen" % size if size
+          else "could not read the screen size")
+    diagnose()
+
     try:
         while True:
             time.sleep(1)
+            size = fit_to_screen(size)
             # xsel exits when it loses the CLIPBOARD selection -- another
             # app took it, or the browser's RFB client sent a cut text of
             # its own.  Republish so the browser always has something.
