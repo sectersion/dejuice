@@ -80,6 +80,13 @@ echo "--- thunar's log ---"
 cat /tmp/thunar.log
 wmctrl -l 2>&1
 
+echo "=== the clipboard: can the container own the X selection? ==="
+ls -l /opt/xfce/usr/bin/xsel 2>&1
+for d in :1 :2; do
+  DISPLAY=$d /opt/xfce/usr/bin/xsel -b -i "CLIPME-$d" 2>&1
+  echo "$d says: [$(DISPLAY=$d /opt/xfce/usr/bin/xsel -b -o 2>&1)]"
+done
+
 echo "=== screenshot of :2 (base64 follows) ==="
 ffmpeg -hide_banner -loglevel error -f x11grab -video_size 1280x728 \
   -i :2 -frames:v 1 -y /tmp/shot.png 2>&1
