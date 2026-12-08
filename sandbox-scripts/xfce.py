@@ -204,6 +204,18 @@ APPS = {
 #   the D-Bus service file says "Exec=/usr/bin/Thunar", and /usr is
 #   read-only and has no Thunar in it, so the activation would fail.
 THUNAR = PREFIX + "/usr/bin/thunar"
+
+# The clipboard bridge.  The platform's VNC server (Xtigervnc :1) sends the
+# CLIPBOARD selection of the display it serves to its RFB clients as a
+# ServerCutText message, and the browser's own RFB client turns that into a
+# CustomEvent("clipboard") on the RFB object.  The IDE never subscribes to
+# that event -- but the client implements it, so the channel exists.
+#
+# xsel is the only way to own a selection: the image has xdotool (it types
+# and clicks) but nothing that can hold a selection, and xclip is not
+# installed either.
+XSEL = PREFIX + "/usr/bin/xsel"
+
 THUNAR_DESKTOP = """[Desktop Entry]
 Type=Application
 Name=File Manager
@@ -451,6 +463,38 @@ def dbus_has_name(name):
     return name in out.stdout
 
 
+def publish_clipboard(text, display=None):
+    """Own the platform display's CLIPBOARD selection and put text in it.
+
+    The platform's display is :1, and the browser's canvas is an RFB client
+    of it -- so anything that owns :1's CLIPBOARD is forwarded to the browser
+    as a ServerCutText message.  The platform's client turns that into a
+    CustomEvent("clipboard") on the RFB object; the IDE never subscribes to
+    it, but the channel is there and it works.
+
+    xsel -b -i reads the text from stdin and then serves that selection
+    until it loses ownership of it.  -n keeps it in the foreground instead
+    of forking, so we hold the process and can see when it dies -- which is
+    how we know the selection was taken away from us and needs republishing.
+
+    Returns the xsel process, or None if xsel is not installed.
+    """
+    display = display or os.environ.get("DISPLAY", ":1")
+    if not os.path.exists(XSEL):
+        return None
+    proc = subprocess.Popen([XSEL, "-b", "-i", "-n"],
+                            env=dict(ENV, DISPLAY=display),
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    try:
+        proc.stdin.write(text.encode())
+        proc.stdin.close()
+    except OSError:
+        return None
+    return proc
+
+
 def main(after_start=None):
     if not unpack_debs():
         print("no deb tarball at %s -- upload xfce-debs.tar.gz first" % TARBALL)
@@ -513,12 +557,28 @@ def main(after_start=None):
           % (NEST_DISPLAY, viewer.pid))
     print("the panel's Applications menu launches programs inside the desktop")
 
+    # The clipboard, published to the platform display so the browser's VNC
+    # client sees it.  TigerVNC's vncviewer forwards cut text both ways
+    # between :1 and :2, so this also lands on the nested desktop.
+    clipboard_text = "JuiceMind XFCE nested desktop is up on %s" % NEST_DISPLAY
+    clipboard = publish_clipboard(clipboard_text)
+    if clipboard is not None:
+        print("clipboard: published to %s (the browser sees it as a "
+              "clipboard event)" % os.environ.get("DISPLAY", ":1"))
+    else:
+        print("clipboard: xsel is not installed -- no clipboard channel")
+
     if after_start is not None:
         after_start()
 
     try:
         while True:
             time.sleep(1)
+            # xsel exits when it loses the CLIPBOARD selection -- another
+            # app took it, or the browser's RFB client sent a cut text of
+            # its own.  Republish so the browser always has something.
+            if clipboard is not None and clipboard.poll() is not None:
+                clipboard = publish_clipboard(clipboard_text)
     except KeyboardInterrupt:
         pass
     finally:

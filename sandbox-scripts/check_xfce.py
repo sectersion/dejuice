@@ -626,9 +626,39 @@ try:
 except Exception as e:                        # noqa: BLE001 - report, do not crash
     errors.append("could not look inside the xsel deb: %s" % e)
 
+# 18. the clipboard bridge in the script
+#
+#     The browser's canvas is an RFB client of the platform's display :1, and
+#     the platform's client turns a ServerCutText into a CustomEvent
+#     ("clipboard").  So the container publishes to the browser by owning
+#     :1's CLIPBOARD selection -- which is what publish_clipboard() does.
+#
+#     The check is that the script actually calls xsel with -b -i (own the
+#     CLIPBOARD, read the text from stdin) and with -n (do not fork, so the
+#     script can see when the selection is lost and republish).
+if not hasattr(xfce, "publish_clipboard"):
+    errors.append("the script has no publish_clipboard() -- the container "
+                  "never publishes anything to the browser")
+else:
+    pub = next((n for n in ast.walk(tree)
+                if isinstance(n, ast.FunctionDef)
+                and n.name == "publish_clipboard"), None)
+    flags = set()
+    if pub is not None:
+        for node in ast.walk(pub):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                flags.add(node.value)
+    for flag, why in (("-b", "operate on the CLIPBOARD, not PRIMARY"),
+                      ("-i", "read the text from stdin"),
+                      ("-n", "stay in the foreground, so the script can tell "
+                             "when the selection is lost")):
+        if flag not in flags:
+            errors.append("publish_clipboard does not pass %s to xsel -- %s"
+                          % (flag, why))
+
 if errors:
     print("FAIL")
     for e in errors:
         print("  -", e)
     sys.exit(1)
-print("ok: xfce.py passes 17 static checks")
+print("ok: xfce.py passes 18 static checks")
