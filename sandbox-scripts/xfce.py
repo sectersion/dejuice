@@ -80,10 +80,23 @@ THEME = "Daloa"
 #                             colour is discarded and the desktop is a black
 #                             void.  We have no xfdesktop to draw a
 #                             wallpaper, so the root is ours to paint.
+#
+# The nesting is not decoration, it is the format.  xfconf's per-channel XML
+# is a *tree*: a property name is relative to the property that contains it,
+# and the daemon builds the full path by walking down.  So "/general/theme"
+# is written as <property name="general"> around <property name="theme">.
+#
+# Write it flat and the daemon builds "//general/theme", PROP_NAME_IS_VALID
+# rejects it, xfconf_proptree_add_property() returns NULL and the daemon
+# dereferences it -- xfconfd dies with SIGSEGV while reading the channel.
+# That is not a warning, it is a dead configuration daemon: every client
+# (xfwm4, the panel) then falls back to its built-in defaults, silently.
 XFWm4_PROFILE = """<?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfwm4" version="1.0">
-  <property name="/general/theme" type="string" value="%s"/>
-  <property name="/general/use_compositing" type="bool" value="false"/>
+  <property name="general" type="empty">
+    <property name="theme" type="string" value="%s"/>
+    <property name="use_compositing" type="bool" value="false"/>
+  </property>
 </channel>
 """ % THEME
 
@@ -384,6 +397,23 @@ def start_dbus():
     return address
 
 
+def dbus_has_name(name):
+    """True when the session bus has that name owned.
+
+    A missing dbus-send means we cannot ask the question; we say yes, so
+    the boot continues instead of waiting on a check nobody can make.
+    """
+    try:
+        out = subprocess.run(["dbus-send", "--session",
+                              "--dest=org.freedesktop.DBus", "--print-reply",
+                              "--type=method_call", "/",
+                              "org.freedesktop.DBus.ListNames"],
+                             env=ENV, capture_output=True, text=True)
+    except OSError:
+        return True
+    return name in out.stdout
+
+
 def main(after_start=None):
     if not unpack_debs():
         print("no deb tarball at %s -- upload xfce-debs.tar.gz first" % TARBALL)
@@ -396,7 +426,18 @@ def main(after_start=None):
     write_menu()
 
     start_dbus()
-    spawn_env(LIBDIR + "/xfce4/xfconf/xfconfd")
+
+    # The daemon has to own org.xfce.Xfconf before xfwm4 asks it for its
+    # settings.  libxfconf builds its bus proxy once, at xfconf_init(), and
+    # a WM that starts first gets no answer and silently keeps its built-in
+    # defaults -- theme "Default", compositor on.  The daemon's own output
+    # goes to a log, because a daemon that segfaults while reading a
+    # malformed channel file says so only there.
+    log = open("/tmp/xfconfd.log", "w")
+    spawn_env(LIBDIR + "/xfce4/xfconf/xfconfd", stdout=log, stderr=log)
+    log.close()
+    if not wait_for(lambda: dbus_has_name("org.xfce.Xfconf"), timeout=15.0):
+        print("xfconfd never took org.xfce.Xfconf -- see /tmp/xfconfd.log")
 
     server = spawn_env("Xtigervnc", NEST_DISPLAY, "-geometry", GEOMETRY,
                        "-SecurityTypes", "None", "-rfbport", str(NEST_PORT))
@@ -405,17 +446,19 @@ def main(after_start=None):
         server.terminate()
         return 1
 
-    wm = spawn_env(PREFIX + "/usr/bin/xfwm4", "--display", NEST_DISPLAY)
+    # --compositor=off, not just the setting in the channel file: the flag
+    # is read straight from the command line, so the root colour sticks
+    # even when xfconf is unreachable.  With the compositor on, xfwm4 takes
+    # the root window and repaints it, and xsetroot's colour is gone.
+    wm = spawn_env(PREFIX + "/usr/bin/xfwm4", "--display", NEST_DISPLAY,
+                   "--compositor=off")
     if not wait_for(lambda: wm.poll() is None, timeout=5.0):
         print("xfwm4 died -- check that xfconfd owns org.xfce.Xfconf")
         return 1
 
     # Paint the root window, or the desktop is a black void behind the
     # windows.  xsetroot is in the image; the nested display has no
-    # wallpaper daemon of its own.  This has to come *after* xfwm4: the
-    # compositor repaints the root window, and a colour set before it
-    # starts is thrown away.  (The compositor is off in XFWm4_PROFILE, so
-    # the colour we set here sticks.)
+    # wallpaper daemon of its own.
     spawn_env("xsetroot", "-solid", "#2b3648",
               env=dict(ENV, DISPLAY=NEST_DISPLAY))
 

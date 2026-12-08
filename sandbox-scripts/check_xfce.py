@@ -27,8 +27,10 @@ around.
  11. The themes path fits, and the deb supplies the Default theme.
  12. A literal that is a prefix of a longer string is never patched.
  13. xfwm4's settings channel is well-formed, names a theme the deb ships,
-     and turns the compositor off (with it on, xfwm4 repaints the root
-     window and the desktop background is lost).
+     turns the compositor off (with it on, xfwm4 repaints the root window
+     and the desktop background is lost), and builds property paths that
+     xfconfd can parse -- a path with "//" in it segfaults the daemon and
+     every client falls back to its defaults, silently.
 
 Run: python sandbox-scripts/check_xfce.py
 """
@@ -415,6 +417,55 @@ with tempfile.TemporaryDirectory() as tmp:
 #     before xfwm4 starts, and the theme has to be one the deb ships.
 #     The compositor has to be off: with it on, xfwm4 owns the root window
 #     and repaints it, so the desktop background is a black void.
+#
+#     And every channel file we write has to have paths xfconfd can parse.
+#     The daemon builds a child's path as parent + "/" + name and checks it
+#     with PROP_NAME_IS_VALID(name): it must start with "/", must be longer
+#     than one character, and must not contain "//".  A name that already
+#     starts with "/" makes the path "//general/theme", the check fails,
+#     xfconf_proptree_add_property() returns NULL and the daemon
+#     dereferences it -- xfconfd dies with SIGSEGV, and every client then
+#     silently falls back to its built-in defaults.  We lost a whole
+#     afternoon to a channel file written flat instead of nested.
+def channel_paths(root):
+    """Every property path xfconfd would build while reading a channel file.
+
+    Mirrors the daemon: the path of a child is its parent's path plus
+    "/" plus its own name, and the name is relative to the parent.
+    """
+    paths = []
+
+    def walk(node, cur_path):
+        for child in node:
+            if child.tag != "property":
+                continue
+            full = cur_path + "/" + (child.get("name") or "")
+            paths.append(full)
+            walk(child, full)
+
+    walk(root, "")
+    return paths
+
+
+def prop_name_valid(path):
+    """The daemon's own rule, PROP_NAME_IS_VALID."""
+    return path.startswith("/") and len(path) > 1 and "//" not in path
+
+
+for label, profile in (("xfwm4", xfce.XFWm4_PROFILE),
+                       ("xfce4-panel", xfce.PANEL_PROFILE)):
+    try:
+        channel = ET.fromstring(profile)
+    except ET.ParseError as e:
+        errors.append("the %s profile is not valid XML: %s" % (label, e))
+        continue
+    for path in channel_paths(channel):
+        if not prop_name_valid(path):
+            errors.append("the %s profile builds the invalid path %r -- "
+                          "xfconfd would segfault reading it and every "
+                          "client would fall back to its defaults"
+                          % (label, path))
+
 try:
     wm_channel = ET.fromstring(xfce.XFWm4_PROFILE)
     if wm_channel.tag != "channel" or wm_channel.get("name") != "xfwm4":
@@ -422,15 +473,21 @@ try:
     props = {p.get("name"): p.get("value")
              for p in wm_channel.iter("property")
              if p.get("type") == "string"}
-    if props.get("/general/theme") != xfce.THEME:
-        errors.append("the xfwm4 profile does not set /general/theme to %r"
+    if props.get("theme") != xfce.THEME:
+        errors.append("the xfwm4 profile does not set the theme to %r"
                       % xfce.THEME)
     bools = {p.get("name"): p.get("value")
              for p in wm_channel.iter("property")
              if p.get("type") == "bool"}
-    if bools.get("/general/use_compositing") != "false":
+    if bools.get("use_compositing") != "false":
         errors.append("the xfwm4 profile leaves the compositor on -- xfwm4 "
                       "repaints the root window and the background is lost")
+    # the theme has to be under /general, where xfwm4 looks for it
+    if "/general/theme" not in channel_paths(wm_channel):
+        errors.append("the xfwm4 profile has no /general/theme property")
+    if "/general/use_compositing" not in channel_paths(wm_channel):
+        errors.append("the xfwm4 profile has no /general/use_compositing "
+                      "property")
 except ET.ParseError as e:
     errors.append("the xfwm4 profile is not valid XML: %s" % e)
 
