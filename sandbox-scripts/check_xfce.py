@@ -71,6 +71,22 @@ def deb_member(data, name):
     raise KeyError(name)
 
 
+def deb_names(data):
+    """Every file name inside a .deb's data tarball."""
+    if not data.startswith(b"!<arch>\n"):
+        raise ValueError("not an ar archive")
+    off = 8
+    while off + 60 <= len(data):
+        hdr = data[off:off + 60]
+        size = int(hdr[48:58].decode("ascii", "replace").strip())
+        body = data[off + 60:off + 60 + size]
+        if hdr[0:16].decode("ascii", "replace").strip().startswith("data.tar"):
+            with tarfile.open(fileobj=io.BytesIO(body), mode="r:*") as tf:
+                return tf.getnames()
+        off += 60 + size + (size % 2)
+    raise KeyError("data.tar")
+
+
 def deb_member_zst(deb_bytes, name):
     """Same, for the zstd payloads python's tarfile cannot read.
 
@@ -369,6 +385,12 @@ try:
         theme = deb_member(deb, "./usr/share/themes/Default/xfwm4/themerc")
         if not theme:
             errors.append("the deb's Default theme has an empty themerc")
+        # the theme we ask for has to be one the deb actually ships, or
+        # xfwm4 silently falls back to the decoration built into the binary
+        names = deb_names(deb)
+        if "./usr/share/themes/%s/xfwm4/themerc" % xfce.THEME not in names:
+            errors.append("the deb ships no %s theme -- xfwm4 would fall back"
+                          % xfce.THEME)
 except Exception as e:                        # noqa: BLE001 - report, do not crash
     errors.append("could not read the Default theme out of the deb: %s" % e)
 

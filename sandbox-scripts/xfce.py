@@ -62,6 +62,12 @@ THEME_OLD = b"/usr/share/themes"
 THEME_NEW = b"/opt/xfce/th\x00"
 THEME_LINK = PREFIX + "/th"
 
+# The window decoration we ask for.  xfwm4 stores it in the xfconf channel
+# "xfwm4" under /general/theme (not /theme), and it defaults to "Default",
+# which the patched path now resolves to the deb's real theme.  Daloa is the
+# nicer one and setting it proves the patched path is the one being read.
+THEME = "Daloa"
+
 # Where xfce4-panel looks for its plugins.  The panel scans a directory of
 # *.desktop descriptors and loads each module from a library directory; both
 # are absolute /usr paths in a read-only /usr, so every lookup misses and the
@@ -341,7 +347,7 @@ def start_dbus():
     return address
 
 
-def main():
+def main(after_start=None):
     if not unpack_debs():
         print("no deb tarball at %s -- upload xfce-debs.tar.gz first" % TARBALL)
         return 1
@@ -372,6 +378,10 @@ def main():
         print("xfwm4 died -- check that xfconfd owns org.xfce.Xfconf")
         return 1
 
+    # Ask for the theme now that the channel exists.  xfwm4 re-themes live,
+    # so this repaints the decorations of the windows already up.
+    spawn_env("xfconf-query", "-c", "xfwm4", "-p", "/general/theme", "-s", THEME)
+
     panel_env = dict(ENV, DISPLAY=NEST_DISPLAY)
     spawn_env(PANEL_BIN, env=panel_env)
 
@@ -383,6 +393,9 @@ def main():
     print("XFCE up: xfwm4 + xfce4-panel on %s, vncviewer on :1 (pid %d)"
           % (NEST_DISPLAY, viewer.pid))
     print("the panel's Applications menu launches programs inside the desktop")
+
+    if after_start is not None:
+        after_start()
 
     try:
         while True:

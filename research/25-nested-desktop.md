@@ -351,9 +351,9 @@ directory, the spec missing `<DefaultAppDirs/>`:
 
 ```console
 $ python sandbox-scripts/check_xfce.py
-real xfwm4: patched 1 occurrence(s), 424616 bytes
+real xfwm4: patched 2 occurrence(s), 424616 bytes
 real xfce4-panel: patched 8 occurrence(s), 375768 bytes
-ok: xfce.py passes 10 static checks
+ok: xfce.py passes 12 static checks
 ```
 
 ## Gotchas
