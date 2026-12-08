@@ -13,6 +13,8 @@ connection in the browser.
 research/   26 technical documents, one per subsystem, each marked verified / inferred
 lib/        small JS client for the API surface (mint, run, files, pool, shard)
 tools/      gshell.js — run shell scripts inside a real JuiceMind container
+            upload.js — put a file in the project (store *and* collab doc)
+            probe-nested-desktop.sh — start the XFCE desktop and check it, headlessly
 sandbox-scripts/  code we actually run inside the sandbox (desktop.py, xterm.py, xfce.py)
 ```
 
@@ -175,11 +177,21 @@ node tools/gshell.js "echo hello" "DISPLAY=$DISPLAY"   # run a shell in a real c
 node tools/gshell.js --file probe.sh                   # run a script
 node tools/gshell.js --multi 3 --file probe.sh         # three independent containers
 node lib/cli.js run --ideId $JUICEMIND_IDE_ID --lang python
+node tools/upload.js sandbox-scripts/xfce.py main.py   # put a file in the project
 ```
 
 `tools/gshell.js` opens a graphics socket, writes a base64 blob to `/tmp/probe.sh` and runs it; the
 output is delimited by `<<<GSHELL_BEGIN>>>` / `<<<GSHELL_END>>>`. Each connection gets **its own
 container** (verified: distinct `/unixdir/<id>`, distinct pid 1), so nothing persists between runs.
+
+`tools/upload.js` writes the file store *and* the collab doc — the store is what the runner
+executes, the doc is what the IDE reads, and uploading only one of them is why an upload can look
+like it did nothing.
+
+`tools/probe-nested-desktop.sh` is a ready-made probe for the XFCE desktop: run it with
+`node tools/gshell.js --file tools/probe-nested-desktop.sh` and it starts the desktop, checks the
+root pixel, the bus name, the WM's settings and the window list, and returns a PNG of the nested
+display as base64.
 
 The token is a Firebase ID token for project `juicemind-a9d9e` and lasts an hour; the refresh
 procedure is in [24-graphics-desktop.md](research/24-graphics-desktop.md#refreshing-the-api-token).

@@ -623,17 +623,23 @@ for input, and **bash → xterm → xfwm4 → `:2` → Xtigervnc → websockify 
 ## Reproduce
 
 ```bash
+export JUICEMIND_TOKEN=<firebase id token>        # see research/14-auth-flow.md
+export JUICEMIND_IDE_ID=<your project uuid>
+
 # 1. the tarball of debs has to be in the project
 #    (uploaded with POST https://ide.juicemind.com/upload/file?ideId=…&path=/&filename=…)
 # 2. the script, as the project's main.py
-cp sandbox-scripts/xfce.py .work/xfce-upload.py
-node .work/upload.js .work/xfce-upload.py main.py
+node tools/upload.js sandbox-scripts/xfce.py main.py
 # 3. the static check, which needs no container
 python sandbox-scripts/check_xfce.py
 # 4. Run in the browser, then drive the canvas:
 #    click the Applications button, click Terminal, type into the xterm
 #    (the click coordinates are in "the menu works over the wire" above)
 ```
+
+`tools/upload.js` writes **twice** on purpose: the file store (what the runner reads) and the
+collab doc (what the IDE and `fileOperations.getFile` read). Uploading only the store is why an
+upload can look like it did nothing while the old code keeps running.
 
 The check is the important part, because four of the bugs above are static mistakes that fail
 silently at runtime — the ELF patch corrupting a binary, the menu file landing in the wrong
@@ -647,14 +653,36 @@ real xfce4-panel: patched 8 occurrence(s), 375768 bytes
 ok: xfce.py passes 13 static checks
 ```
 
-To check the runtime behaviour without a browser, run a probe that starts the desktop and tests
+To check the runtime behaviour without a browser, run the probe: it starts the desktop and tests
 it **in the same script** (the container is per connection — see above):
 
 ```bash
-node tools/gshell.js --file .work/probe-xfce15.sh
+node tools/gshell.js --file tools/probe-nested-desktop.sh
 ```
 
-which ends with the pixel sample, the `xfconf-query` reads and a base64 PNG of the nested display.
+which prints the root pixel, the bus name, the WM's own settings, the window list before and
+after a terminal is launched, and ends with a base64 PNG of the nested display:
+
+```
+root pixel:  43 54 72  (43 54 72 = #2b3648, not black)
+wm pid=192
+cfg=/tmp/xfce-config
+=== who owns the xfconf bus name? ===
+"org.xfce.Xfconf"
+=== what the WM thinks its settings are ===
+Daloa
+false
+=== the window list ===
+0x00400003 -1 JuiceMind xfce4-panel
+=== launch a terminal from the desktop ===
+0x00400003 -1 JuiceMind xfce4-panel
+0x0060000c  0 JuiceMind xterm
+```
+
+The probe borrows the window manager's environment (`/proc/<pid>/environ`) to get the
+`LD_LIBRARY_PATH`, the session bus address and the XDG settings the script gave it — without
+those, `xfconf-query` cannot even load `libxfconf`, and the bus query answers for the
+platform's bus instead of ours.
 
 ## Gotchas
 
