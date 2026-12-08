@@ -15,7 +15,7 @@ a clock, a window list, and an Applications menu that actually launches things.
 Observed 2026-12-07 in **our own** sandbox: `play.juicemind.com/sandbox/6d282b4a-…`, project
 language `pythonmatplotlib` (graphics path), project id `6d282b4a-b389-405b-9ac8-470118b8763d`.
 
-The deliverable is `sandbox-scripts/xfce.py` (~380 lines) plus the tarball `xfce-debs.tar.gz` it
+The deliverable is `sandbox-scripts/xfce.py` (~500 lines) plus the tarball `xfce-debs.tar.gz` it
 unpacks. Everything below is what it depends on.
 
 ## Why the platform's `:1` cannot be a desktop
@@ -191,6 +191,208 @@ dbus-daemon --session --fork --print-address     # then export DBUS_SESSION_BUS_
 xfconfd                                        # by its real path: the dbus service file's Exec is absolute
 ```
 
+## The channel file is a tree, and a flat one kills the daemon
+
+**verified** — this is the bug that cost the most, because nothing says it happened.
+
+`xfwm4` 4.16.1 does **not** use GSettings. It talks to `libxfconf` directly, on the channel named
+`xfwm4`, and composes each property path at runtime:
+
+```c
+/* xfwm4 src_settings.c */
+gchar *path = g_strconcat ("/general/", rc[i].option, NULL);
+```
+
+So the two settings we need are `/general/theme` and `/general/use_compositing`. The first version
+of our channel file wrote them flat:
+
+```xml
+<channel name="xfwm4" version="1.0">
+  <property name="/general/theme" type="string" value="Daloa"/>
+  <property name="/general/use_compositing" type="bool" value="false"/>
+</channel>
+```
+
+That is not a formatting nicety. xfconf's per-channel XML is a **tree**, and the daemon builds a
+child's path from its parent's:
+
+```c
+/* xfconfd xfconfd_xfconf-backend-perchannel-xml.c */
+g_strlcpy(fullpath, state->cur_path, MAX_PROP_PATH);
+g_strlcat(fullpath, "/", MAX_PROP_PATH);
+g_strlcat(fullpath, name, MAX_PROP_PATH);
+```
+
+`cur_path` is `""` at the top level, so the flat name gives `//general/theme`. And then:
+
+```c
+#define PROP_NAME_IS_VALID(name) \
+    ( (name) && (name)[0] == '/' && (name)[1] != 0 && !strstr((name), "//") )
+
+static GNode *
+xfconf_proptree_add_property (GNode *proptree, const gchar *name, ...)
+{
+    ...
+    g_return_val_if_fail (PROP_NAME_IS_VALID (name), NULL);
+```
+
+The path contains `//`, so the check fails, the function returns `NULL` — and the caller
+dereferences it:
+
+```c
+GNode *pnode = xfconf_proptree_add_property (state->channel->properties, fullpath, ...);
+prop = pnode->data;                  /* pnode is NULL */
+```
+
+**`xfconfd` dies with SIGSEGV while reading the channel file.** Nothing says so out loud: the
+daemon was spawned with its output going to `/dev/null`, and when it dies the *clients* do not
+report an error either — libxfconf's proxy is `NULL`, so `xfwm4` quietly falls back to its
+built-in defaults and carries on. The only symptoms are that the theme reads back as `Default`
+and that the compositor stays on.
+
+The fix is to write the file the way the daemon's **own writer** writes it — nested:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+
+<channel name="xfwm4" version="1.0">
+  <property name="general" type="empty">
+    <property name="theme" type="string" value="Daloa"/>
+    <property name="use_compositing" type="bool" value="false"/>
+  </property>
+</channel>
+```
+
+`general` is a *branch* (`type="empty"`) and `theme` is relative to it, so the path the daemon
+builds is `/general/theme` — valid. `check_xfce.py` now rebuilds the paths the daemon would build
+and asserts `PROP_NAME_IS_VALID` on each of them, for both channels we write.
+
+**verified** — in the container, with the nested file:
+
+```
+$ xfconf-query -c xfwm4 -p /general/theme
+Daloa
+$ xfconf-query -c xfwm4 -p /general/use_compositing
+false
+```
+
+and the file on disk afterwards is the daemon's own rewrite — our two properties *plus* every
+default `xfwm4` has, in one tree, which is the proof that the daemon read ours and merged them:
+
+```xml
+<channel name="xfwm4" version="1.0">
+  <property name="general" type="empty">
+    <property name="theme" type="string" value="Daloa"/>
+    <property name="use_compositing" type="bool" value="false"/>
+    <property name="activate_action" type="string" value="bring"/>
+    …
+```
+
+## The compositor owns the root window
+
+**verified** — with the compositor on, the desktop behind the windows is a black void.
+
+`xfwm4` starts the compositor from `main.c`, and the compositor is the only thing that repaints the
+root window:
+
+```c
+/* xfwm4 main.c */
+display_info->enable_compositor = compositor;      /* --compositor=on|off */
+...
+if (display_info->enable_compositor)
+    init_compositor_screen ();                       /* -> compositorManageScreen() */
+```
+
+`compositorManageScreen()` takes the root window and repaints it, discarding the colour `xsetroot`
+set. With the compositor off, the root keeps the colour:
+
+```
+$ DISPLAY=:2 ffmpeg -hide_banner -loglevel error -f x11grab -video_size 1280x728 \
+      -i :2 -frames:v 1 -vf "crop=1:1:640:300" -f rawvideo -pix_fmt rgb24 - | od -An -tu1
+  43  54  72                       # #2b3648 -- the colour xsetroot was given
+```
+
+There are two ways to turn it off, and the script uses both on purpose:
+
+- `--compositor=off` on the command line — read straight from argv, so it holds **even when xfconf
+  is unreachable**;
+- `/general/use_compositing=false` in the channel file — what the WM's own settings say.
+
+## xfconfd has to own the bus name before the WM asks
+
+**verified** — libxfconf builds its D-Bus proxy **once**, in `xfconf_init()`:
+
+```c
+/* libxfconf xfconf.c */
+proxy = g_dbus_proxy_new_sync (connection, ..., "org.xfce.Xfconf", ...);
+```
+
+If the daemon is not on the bus yet, that proxy is `NULL` and stays `NULL` — there is no retry, no
+reconnect, no error. The WM starts, asks for its settings, gets nothing, and keeps its compiled-in
+defaults. So the script waits for the name before it starts the WM:
+
+```
+$ dbus-send --session --dest=org.freedesktop.DBus --print-reply \
+      --type=method_call / org.freedesktop.DBus.ListNames | grep xfconf
+      string "org.xfce.Xfconf"
+```
+
+and it keeps `xfconfd`'s output in `/tmp/xfconfd.log` instead of `/dev/null`, because a daemon that
+segfaults while reading a malformed channel file says so **only there**.
+
+## Where the decoration theme comes from
+
+**verified** — `xfwm4` does not look in `/usr/share/themes` directly. libxfce4util keeps a list of
+theme directories and joins each entry with `<name>/xfwm4/themerc`:
+
+```c
+/* libxfce4util xfce-resource.c */
+xfce_resource_push_path (XFCE_RESOURCE_THEMES, DATADIR "/themes");
+...
+xfce_resource_lookup (XFCE_RESOURCE_THEMES, theme, "xfwm4/themerc", …);
+```
+
+The list contains `<XDG_DATA_DIRS entry>/themes` for every entry, and the ELF-patched literal
+(`/opt/xfce/th`). With `XDG_DATA_DIRS=/usr/share:/opt/xfce/usr/share` the deb's own theme is
+reachable without the patch at all:
+
+```
+/opt/xfce/usr/share/themes/Daloa/xfwm4/themerc
+/opt/xfce/usr/share/themes/Daloa/xfwm4/{close,menu,maximize,minimize,shade,stick,title}-*.png
+```
+
+The theme we ask for has to be one the deb actually ships, or `xfwm4` falls back to the decoration
+built into the binary — which is why `check_xfce.py` reads the deb's file list and fails if
+`Daloa` is missing.
+
+## Verifying it without a browser
+
+**verified** — the whole desktop can be checked headlessly, which is much faster than driving the
+canvas. Two tricks:
+
+**Sample the root pixel.** `ffmpeg` can grab an X display and crop one pixel out of it:
+
+```sh
+DISPLAY=:2 ffmpeg -hide_banner -loglevel error -f x11grab -video_size 1280x728 \
+    -i :2 -frames:v 1 -vf "crop=1:1:640:300" -f rawvideo -pix_fmt rgb24 - | od -An -tu1
+#  43  54  72
+```
+
+**Screenshot the display.** Same grabber, to a PNG. `base64 -w0` prints it, and the bytes come
+back through the runner's terminal output, so the image ends up on this side without a file API:
+
+```sh
+DISPLAY=:2 ffmpeg -hide_banner -loglevel error -f x11grab -video_size 1280x728 \
+    -i :2 -frames:v 1 -y /tmp/shot.png
+base64 -w0 /tmp/shot.png
+```
+
+**The container is per connection.** Every WebSocket to the runner gets its own container
+(verified: distinct `/unixdir/<id>`, distinct pid 1), so `/opt/xfce`, `/tmp/xfce-config` and the
+whole nested display are gone between runs. Only the *project* directory survives. A probe
+therefore has to start the desktop and test it **in the same script** — a second run finds no
+`/opt/xfce` and no display `:2` at all.
+
 ## The Applications menu: garcon's rules
 
 **verified** — this is the part that cost the most, because all three rules are counter-intuitive
@@ -332,6 +534,30 @@ So the whole chain works: click → garcon menu → `.desktop` → `Exec` → `x
 managed by `xfwm4` → rendered on `:2` → relayed by `Xtigervnc :2` → shown by `vncviewer` on `:1` →
 RFB → the canvas in the browser.
 
+**verified** — a headless screenshot of the nested display, taken with `ffmpeg` while an `xterm` is
+open on it. The window carries the **Daloa** decorations (the theme the channel file asks for),
+the panel below carries the Applications menu, the tasklist button for the `xterm`, the pager and
+the clock, and the root window is `#2b3648` rather than black:
+
+```
++---------------------------------------------------------------+
+| +---------------- xterm ----------------+                     |
+| |bash-5.1$                              |                     |
+| |                                       |   #2b3648           |
+| +---------------------------------------+                     |
+| +---------------------------------------------------------------+
+| Applications | xterm            | tasklist | pager | Tue 8 Dec  |
++---------------------------------------------------------------+
+```
+
+and the window list confirms that `xfwm4` is the one managing them:
+
+```
+$ wmctrl -l
+0x00400003 -1 JuiceMind xfce4-panel
+0x0060000c  0 JuiceMind xterm
+```
+
 ## Reproduce
 
 ```bash
@@ -345,16 +571,26 @@ python sandbox-scripts/check_xfce.py
 # 4. Run in the browser, then drive the canvas
 ```
 
-The check is the important part, because three of the bugs above are static mistakes that fail
+The check is the important part, because four of the bugs above are static mistakes that fail
 silently at runtime — the ELF patch corrupting a binary, the menu file landing in the wrong
-directory, the spec missing `<DefaultAppDirs/>`:
+directory, the spec missing `<DefaultAppDirs/>`, and the channel file naming its properties
+flat:
 
 ```console
 $ python sandbox-scripts/check_xfce.py
 real xfwm4: patched 2 occurrence(s), 424616 bytes
 real xfce4-panel: patched 8 occurrence(s), 375768 bytes
-ok: xfce.py passes 12 static checks
+ok: xfce.py passes 13 static checks
 ```
+
+To check the runtime behaviour without a browser, run a probe that starts the desktop and tests
+it **in the same script** (the container is per connection — see above):
+
+```bash
+node tools/gshell.js --file .work/probe-xfce15.sh
+```
+
+which ends with the pixel sample, the `xfconf-query` reads and a base64 PNG of the nested display.
 
 ## Gotchas
 
@@ -377,6 +613,15 @@ ok: xfce.py passes 12 static checks
   matches that stand alone between NULs.
 - **The `wrapper` helper does not exist** in XFCE 4.16 — the panel's literal for it is dead code.
   Patch it anyway (it is in the binary) but do not expect a file there.
+- **A channel file with a flat property name segfaults `xfconfd`**, and the client falls back to
+  its defaults *without an error*. Nest the properties, and check the paths against
+  `PROP_NAME_IS_VALID` before shipping them.
+- **`/dev/null` hides a dead daemon.** `xfconfd` is spawned with its output going somewhere; keep
+  it in a file, or the SIGSEGV that killed it was invisible.
+- **The bus name has to be there before the WM starts.** libxfconf's proxy is created once, with no
+  retry, so a WM that starts first keeps its built-in defaults for good.
+- **Each runner connection is a fresh container.** `/opt/xfce`, the display and
+  `$XDG_CONFIG_HOME` do not survive between runs; only the project directory does.
 
 ## Open questions
 

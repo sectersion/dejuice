@@ -63,7 +63,7 @@ the editor buffer. [13-full-system-map.md](research/13-full-system-map.md) is th
 | [06-mintticket.md](research/06-mintticket.md) | The one-call credential step: Firebase idToken → runner JWT |
 | [10-baseline.md](research/10-baseline.md) | Fact sheet for a *non-graphics* container: what it can and cannot do |
 | [24-graphics-desktop.md](research/24-graphics-desktop.md) | **A real desktop over VNC**: the kiosk fluxbox, the Tk menu-activation rule, five silent bugs |
-| [25-nested-desktop.md](research/25-nested-desktop.md) | **A real XFCE desktop**: a nested X server, shipping XFCE without a package manager, patching the read-only `/usr`, garcon's menu rules |
+| [25-nested-desktop.md](research/25-nested-desktop.md) | **A real XFCE desktop**: a nested X server, shipping XFCE without a package manager, patching the read-only `/usr`, xfconf's channel format, garcon's menu rules |
 
 ### Inside the container
 
@@ -133,18 +133,27 @@ patched in place in the ELF (a replacement may not be longer than the original, 
 to be patched). The panel layout is written straight into xfconf's per-channel XML, and the
 Applications menu is a garcon `.menu` spec plus `.desktop` files.
 
+Two findings from this are worth their own lines, because both fail *silently*:
+
+- **A channel file with a flat property name segfaults `xfconfd`.** xfconf's per-channel XML is a
+  tree; the daemon builds a child's path as parent + `"/"` + name, so `<property name="/general/theme">`
+  becomes `//general/theme`, `PROP_NAME_IS_VALID` rejects it, and the daemon dereferences the NULL
+  it got back. The WM then falls back to its built-in defaults without an error.
+- **The compositor owns the root window.** With it on, `xsetroot`'s colour is discarded and the
+  desktop is a black void, so `xfwm4` is started with `--compositor=off`.
+
 The result is a desktop that behaves like one — the menu launches an `xterm` on the nested server,
-`xfwm4` decorates it, the tasklist grows a window button:
+`xfwm4` decorates it with the Daloa theme, the tasklist grows a window button:
 
 ```console
 $ python sandbox-scripts/check_xfce.py
 real xfwm4: patched 2 occurrence(s), 424616 bytes
 real xfce4-panel: patched 8 occurrence(s), 375768 bytes
-ok: xfce.py passes 12 static checks
+ok: xfce.py passes 13 static checks
 ```
 
-The recipe, the ELF-patching rules and garcon's three counter-intuitive menu rules are in
-[25-nested-desktop.md](research/25-nested-desktop.md).
+The recipe, the ELF-patching rules, xfconf's channel format and garcon's three counter-intuitive
+menu rules are in [25-nested-desktop.md](research/25-nested-desktop.md).
 
 ## Running the tooling
 
