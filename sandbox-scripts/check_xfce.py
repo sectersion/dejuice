@@ -24,6 +24,8 @@ around.
      menus/<XDG_MENU_PREFIX>applications.menu and searches the *config*
      dirs only; the .desktop files have to be in $XDG_DATA_DIRS/applications,
      and the spec needs <DefaultAppDirs/> or garcon scans no app dir at all.
+ 11. The themes path fits, and the deb supplies the Default theme.
+ 12. A literal that is a prefix of a longer string is never patched.
 
 Run: python sandbox-scripts/check_xfce.py
 """
@@ -44,6 +46,12 @@ xfce = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(xfce)
 
 errors = []
+
+# check 10 rewrites the module's paths to run against a temp dir; keep the
+# originals so the checks after it see the real thing.
+ORIG_PREFIX = xfce.PREFIX
+ORIG_CONFIG_HOME = xfce.CONFIG_HOME
+ORIG_ENV = xfce.ENV
 
 
 def deb_member(data, name):
@@ -108,11 +116,14 @@ if b"/" not in xfce.NEW_PATH:
     errors.append("NEW_PATH has no directory component")
 
 # 2. the patch on a synthetic file with two copies of the path
+#
+#     The copies have to stand alone (NUL on both sides), because a literal
+#     that is a prefix of a longer string shares its storage with it.
 with tempfile.TemporaryDirectory() as tmp:
     fake = pathlib.Path(tmp) / "fake"
     stub = pathlib.Path(tmp) / "stub"
     stub.write_bytes(b"stub")
-    original = b"junk" + xfce.OLD_PATH + b"tail" + xfce.OLD_PATH
+    original = b"\x00" + xfce.OLD_PATH + b"\x00" + xfce.OLD_PATH + b"\x00"
     fake.write_bytes(original)
     n = xfce.patch_defaults_path(binary=str(fake), src=str(stub),
                                   defaults_dir=str(pathlib.Path(tmp) / "d"))
@@ -153,7 +164,11 @@ if real is not None:
             errors.append("real binary still contains the old path")
         if xfce.NEW_PATH[:-1] not in blob:
             errors.append("real binary does not contain the new path")
-        if n < 1:
+        if xfce.THEME_OLD in blob:
+            errors.append("real binary still contains the themes path")
+        if xfce.THEME_NEW[:-1] not in blob:
+            errors.append("real binary does not contain the new themes path")
+        if n < 2:
             errors.append("real binary had no copy of the path to patch")
         print("real xfwm4: patched %d occurrence(s), %d bytes" % (n, len(blob)))
 
@@ -329,10 +344,49 @@ with tempfile.TemporaryDirectory() as tmp:
                               % (name, app_dir))
     finally:
         os.chdir(here)
+        xfce.PREFIX = ORIG_PREFIX
+        xfce.CONFIG_HOME = ORIG_CONFIG_HOME
+        xfce.ENV = ORIG_ENV
+
+# 11. the themes path, and the theme it has to find
+#
+#     xfwm4 looks for its decorations in <themes>/<name>/xfwm4/.  The image's
+#     /usr/share/themes holds only a GTK theme (Default/gtk-3.0), so without
+#     the patch the WM falls back to the decoration built into the binary.
+#     Our deb has to supply the Default theme, or the patched path buys
+#     nothing.
+if len(xfce.THEME_NEW) > len(xfce.THEME_OLD):
+    errors.append("the themes replacement does not fit in the literal")
+if not xfce.THEME_NEW.endswith(b"\x00"):
+    errors.append("the themes replacement is not NUL-terminated")
+if not xfce.THEME_LINK.startswith(xfce.PREFIX):
+    errors.append("the themes link points outside our prefix")
+try:
+    deb = tarball_deb("xfwm4")
+    if deb is None:
+        print("note: no xfwm4 deb in the tarball -- skipped the theme check")
+    else:
+        theme = deb_member(deb, "./usr/share/themes/Default/xfwm4/themerc")
+        if not theme:
+            errors.append("the deb's Default theme has an empty themerc")
+except Exception as e:                        # noqa: BLE001 - report, do not crash
+    errors.append("could not read the Default theme out of the deb: %s" % e)
+
+# 12. a literal that is only a prefix of a longer string must be left alone
+with tempfile.TemporaryDirectory() as tmp:
+    fake = pathlib.Path(tmp) / "merged"
+    original = b"\x00" + xfce.OLD_PATH + b"-extra\x00"
+    fake.write_bytes(original)
+    n = xfce.patch_paths(str(fake), [(xfce.OLD_PATH, xfce.NEW_PATH)])
+    if n:
+        errors.append("patched %d merged occurrence(s) -- it shares storage "
+                      "with a longer string" % n)
+    if fake.read_bytes() != original:
+        errors.append("patch changed a merged string")
 
 if errors:
     print("FAIL")
     for e in errors:
         print("  -", e)
     sys.exit(1)
-print("ok: xfce.py passes 10 static checks")
+print("ok: xfce.py passes 12 static checks")

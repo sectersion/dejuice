@@ -15,8 +15,9 @@ Then the nested-X trick from nested.py shows it on the platform's canvas:
 Three things make this harder than fluxbox:
 
   * xfwm4 hardcodes PACKAGE_DATADIR/defaults = /usr/share/xfwm4/defaults and
-    exits(1) when it is missing.  /usr is a read-only bind in the sandbox, so
-    we patch those 15 bytes in the ELF to point at our own prefix.
+    exits(1) when it is missing, and it looks for its window decorations in
+    /usr/share/themes.  /usr is a read-only bind in the sandbox, so we patch
+    those literals in the ELF to point at our own prefix.
   * xfce4-panel hardcodes where its plugins live -- descriptors in
     /usr/share/xfce4/panel/plugins, modules in
     /usr/lib/x86_64-linux-gnu/xfce4/panel/plugins -- and spawns
@@ -50,6 +51,16 @@ GEOMETRY = "1280x728"
 # "/opt/xfwm4\0" is 11 bytes and the leftover becomes a harmless stray string.
 OLD_PATH = b"/usr/share/xfwm4"
 NEW_PATH = b"/opt/xfwm4\x00"
+
+# xfwm4 also has the themes directory baked in: it looks for its window
+# decorations in <themes>/<name>/xfwm4/.  The image's /usr/share/themes
+# holds only a GTK theme (Default/gtk-3.0), so xfwm4 finds no decoration
+# theme and falls back to the one built into the binary.  Our deb ships the
+# real ones (Daloa, Default, Kokodi, Moheli), but /usr is read-only -- so
+# patch the literal and point the short path at our copy.
+THEME_OLD = b"/usr/share/themes"
+THEME_NEW = b"/opt/xfce/th\x00"
+THEME_LINK = PREFIX + "/th"
 
 # Where xfce4-panel looks for its plugins.  The panel scans a directory of
 # *.desktop descriptors and loads each module from a library directory; both
@@ -164,8 +175,8 @@ def spawn(*args, **kw):
 def spawn_env(*args, **kw):
     """Same, but with our own environment (LD_LIBRARY_PATH and friends).
 
-    The env is a default, not an argument: passing env= here too would hand
-    Popen the keyword twice and raise TypeError.
+    env= may be passed to override it -- the keyword is set, not added, so
+    Popen never sees it twice.
     """
     kw.setdefault("env", ENV)
     kw.setdefault("stdout", subprocess.DEVNULL)
@@ -210,46 +221,25 @@ def unpack_debs():
     return os.path.exists(LIBDIR)
 
 
-def patch_defaults_path(binary=None, src=None, defaults_dir=None):
-    """Point xfwm4's baked-in PACKAGE_DATADIR at our writable prefix.
+def patch_paths(binary, pairs):
+    """Replace baked-in path literals in an ELF, in place.
 
-    Every copy of the string is replaced: a second occurrence (say in
-    .dynstr) would leave the WM looking in the read-only /usr.
+    Three rules, all of them load-bearing:
+
+      * the replacement may not be longer than the original -- there is no
+        room, and anything past the string would be read as part of it;
+      * it is NUL-terminated, and the leftover bytes are NUL too, so the
+        string ends where it should;
+      * it only replaces a literal that stands alone (NUL on both sides).
+        A tail-merged string shares its storage with a longer one, and
+        patching it would corrupt that one.
+
     Returns the number of occurrences patched.
     """
-    binary = binary or PREFIX + "/usr/bin/xfwm4"
-    src = src or DEFAULTS_SRC
-    defaults_dir = defaults_dir or DEFAULTS_DIR
-    with open(binary, "rb") as fh:
-        blob = bytearray(fh.read())
-    at = blob.find(OLD_PATH)
-    if at < 0:
-        return 0                         # already patched, or an unexpected build
-    patched = 0
-    while at >= 0:
-        blob[at:at + len(NEW_PATH)] = NEW_PATH
-        patched += 1
-        at = blob.find(OLD_PATH, at + len(NEW_PATH))
-    with open(binary, "wb") as fh:
-        fh.write(bytes(blob))
-    os.makedirs(defaults_dir, exist_ok=True)
-    with open(src, "rb") as fin, open(defaults_dir + "/defaults", "wb") as fout:
-        fout.write(fin.read())
-    return patched
-
-
-def patch_panel_paths(binary=None):
-    """Point xfce4-panel's baked plugin paths at our writable prefix.
-
-    Each literal is replaced where it stands alone (NUL on both sides): a
-    tail-merged string shares its storage with a longer one, and patching it
-    would corrupt that one.  Returns the number of occurrences patched.
-    """
-    binary = binary or PANEL_BIN
     with open(binary, "rb") as fh:
         blob = bytearray(fh.read())
     patched = 0
-    for old, new in sorted(PANEL_PATHS, key=lambda pair: -len(pair[0])):
+    for old, new in sorted(pairs, key=lambda pair: -len(pair[0])):
         if len(new) > len(old):
             raise ValueError("replacement for %s does not fit" % old)
         at = blob.find(old)
@@ -267,12 +257,36 @@ def patch_panel_paths(binary=None):
     return patched
 
 
+def patch_defaults_path(binary=None, src=None, defaults_dir=None):
+    """Point xfwm4's baked-in PACKAGE_DATADIR and themes dir at our prefix.
+
+    Every copy of the string is replaced: a second occurrence (say in
+    .dynstr) would leave the WM looking in the read-only /usr.
+    Returns the number of occurrences patched.
+    """
+    binary = binary or PREFIX + "/usr/bin/xfwm4"
+    src = src or DEFAULTS_SRC
+    defaults_dir = defaults_dir or DEFAULTS_DIR
+    patched = patch_paths(binary, [(OLD_PATH, NEW_PATH),
+                                   (THEME_OLD, THEME_NEW)])
+    os.makedirs(defaults_dir, exist_ok=True)
+    with open(src, "rb") as fin, open(defaults_dir + "/defaults", "wb") as fout:
+        fout.write(fin.read())
+    return patched
+
+
+def patch_panel_paths(binary=None):
+    """Point xfce4-panel's baked plugin paths at our writable prefix."""
+    return patch_paths(binary or PANEL_BIN, PANEL_PATHS)
+
+
 def stage_panel_files():
-    """Put the plugin modules, descriptors and migrate where the panel looks."""
+    """Put the plugin modules, descriptors, migrate and themes where they go."""
     links = [
         (PANEL_LIB, LIBDIR + "/xfce4/panel/plugins"),
         (PANEL_DATA, PREFIX + "/usr/share/xfce4/panel/plugins"),
         (PREFIX + "/migrate", LIBDIR + "/xfce4/panel/migrate"),
+        (THEME_LINK, PREFIX + "/usr/share/themes"),
     ]
     for path, target in links:
         if os.path.islink(path) or os.path.exists(path):
@@ -346,6 +360,12 @@ def main():
         print("nested X server on %s never came up" % NEST_DISPLAY)
         server.terminate()
         return 1
+
+    # Paint the root window, or the desktop is a black void behind the
+    # windows.  xsetroot is in the image; the nested display has no WM yet
+    # and no wallpaper of its own.
+    spawn_env("xsetroot", "-solid", "#2b3648",
+              env=dict(ENV, DISPLAY=NEST_DISPLAY))
 
     wm = spawn_env(PREFIX + "/usr/bin/xfwm4", "--display", NEST_DISPLAY)
     if not wait_for(lambda: wm.poll() is None, timeout=5.0):
