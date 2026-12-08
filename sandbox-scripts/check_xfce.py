@@ -39,6 +39,9 @@ around.
  16. The tarball ships the file manager, its data and the two libraries it
      needs that the image does not have (libnotify4, libthunarx-3-0), and
      the deb really does ship the binary and the icon we refer to.
+ 17. The tarball ships xsel -- the only way to hand text to the X CLIPBOARD
+     selection, which is how a container talks to the browser -- and the
+     binary needs nothing the image does not already have.
 
 Run: python sandbox-scripts/check_xfce.py
 """
@@ -47,6 +50,7 @@ import importlib.util
 import io
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tarfile
@@ -591,9 +595,40 @@ try:
 except Exception as e:                        # noqa: BLE001 - report, do not crash
     errors.append("could not look inside the thunar debs: %s" % e)
 
+# 17. the clipboard tool
+#
+#     xsel is how a container hands text to the X CLIPBOARD selection, which
+#     is the only channel the browser's VNC client reads out of the X server.
+#     Nothing in the image can do this: xdotool types and clicks, but it
+#     cannot own a selection, and xclip is not installed either.
+#
+#     xsel needs only libc and libX11, both of which the image has, so it
+#     drops straight into /opt/xfce without any library debs of its own.
+if tarball_deb("xsel_") is None:
+    errors.append("the tarball has no xsel deb -- the container cannot set the "
+                  "X CLIPBOARD selection")
+try:
+    deb = tarball_deb("xsel_")
+    if deb is not None:
+        if "./usr/bin/xsel" not in deb_names_any(deb):
+            errors.append("the xsel deb does not ship /usr/bin/xsel")
+        else:
+            binary = deb_member(deb, "./usr/bin/xsel")
+            needed = sorted(set(re.findall(rb"lib[\w.+-]*\.so[\d.]*", binary)))
+            names = {n.decode() for n in needed}
+            extra = {n for n in names
+                     if not n.startswith(("libc.so", "libX11.so", "libdl.so",
+                                         "libpthread.so", "libm.so"))}
+            if extra:
+                errors.append("xsel wants libraries the image may not have: %r"
+                              % sorted(extra))
+            print("xsel needs: %r" % names)
+except Exception as e:                        # noqa: BLE001 - report, do not crash
+    errors.append("could not look inside the xsel deb: %s" % e)
+
 if errors:
     print("FAIL")
     for e in errors:
         print("  -", e)
     sys.exit(1)
-print("ok: xfce.py passes 16 static checks")
+print("ok: xfce.py passes 17 static checks")

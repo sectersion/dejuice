@@ -12,8 +12,13 @@
 # Output: .work/xfce-debs.tar.gz   (upload it with tools/upload.js)
 #
 # The list is the set of libraries the shipped binaries actually link
-# against, plus the file manager.  Everything else -- GTK3, cairo, pango,
-# libICE, libSM, the mime database -- the image already has.
+# against, plus the file manager and the clipboard tool.  Everything else --
+# GTK3, cairo, pango, libICE, libSM, the mime database -- the image already
+# has.
+#
+# xsel is the odd one out: it is a program, not a library, and it is the only
+# way to hand text to the X CLIPBOARD selection, which is how a container
+# talks to the browser's VNC client.
 set -e
 
 BASE=${BASE:-http://archive.ubuntu.com/ubuntu}
@@ -52,6 +57,7 @@ pool/universe/t/thunar/thunar_4.16.10-1_amd64.deb
 pool/universe/x/xfce4-panel/xfce4-panel_4.16.3-1_amd64.deb
 pool/universe/x/xfconf/xfconf_4.16.0-2_amd64.deb
 pool/universe/x/xfwm4/xfwm4_4.16.1-1_amd64.deb
+pool/universe/x/xsel/xsel_1.2.0+git9bfc13d.20180109-3_amd64.deb
 LIST
 
 mkdir -p "$DEBS" "$STAGE"
