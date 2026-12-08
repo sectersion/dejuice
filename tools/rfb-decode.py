@@ -30,6 +30,9 @@ ACTIONS = {0x01: "caps", 0x02: "request", 0x04: "peek",
            0x08: "notify", 0x10: "provide"}
 FORMATS = {0x0001: "utf8", 0x0002: "rtf", 0x0004: "html",
            0x0008: "dib", 0x0010: "files"}
+# TigerVNC's common/rfb/fenceTypes.h
+FENCE_FLAGS = {0x01: "blockBefore", 0x02: "blockAfter", 0x04: "syncNext",
+               0x80000000: "request"}
 
 # The platform's browser client is noVNC, so the encodings it negotiates are
 # noVNC's list.  TigerVNC's common/rfb/encodings.h has the pseudo-encodings.
@@ -60,6 +63,12 @@ def action_names(action):
     a "caps" announcement carries every bit set (0x1f)."""
     names = [name for bit, name in ACTIONS.items() if action & bit]
     return "+".join(names) or "action 0x%02x" % action
+
+
+def fence_names(flags):
+    """The fence flags word; the request bit is 1<<31."""
+    names = [name for bit, name in FENCE_FLAGS.items() if flags & bit]
+    return "+".join(names) or "none"
 
 # The platform's browser client is noVNC, so its messages are standard RFB:
 # 150 is EnableContinuousUpdates and 248 is ClientFence.
@@ -157,9 +166,11 @@ def parse_client(b):
                            u16(b, i + 2), u16(b, i + 4))))
             i += 10
         elif t == 248:                                 # ClientFence
+            flags = u32(b, i + 4)
             n = b[i + 8]
             out.append(("ClientFence",
-                        "length %d, %r" % (u32(b, i + 4), b[i + 9:i + 9 + n])))
+                        "flags %s, payload %r"
+                        % (fence_names(flags), b[i + 9:i + 9 + n])))
             i += 9 + n
         else:
             out.append(("unknown type 0x%02x" % t, b[i + 1:i + 11].hex(" ")))
@@ -263,6 +274,8 @@ def selftest():
     assert "SetDesktopSize" in kinds, kinds
     assert "EnableContinuousUpdates" in kinds, kinds
     assert "ClientFence" in kinds, kinds
+    fence = [m for m in msgs if m[0] == "ClientFence"][0]
+    assert "flags none" in fence[1], fence
     assert "ClientCutText" in kinds, kinds
     cut = [m for m in msgs if m[0] == "ClientCutText"][0]
     assert "request" in cut[1] and "utf8" in cut[1], cut
