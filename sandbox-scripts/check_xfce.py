@@ -20,12 +20,17 @@ around.
   7. Patching a synthetic file with all eight literals replaces them all.
   8. The same patch on the real xfce4-panel leaves an intact ELF.
   9. The panel profile and the menu spec are well-formed XML.
+ 10. The menu spec lands where garcon will look for it.  garcon composes
+     menus/<XDG_MENU_PREFIX>applications.menu and searches the *config*
+     dirs only; the .desktop files have to be in $XDG_DATA_DIRS/applications,
+     and the spec needs <DefaultAppDirs/> or garcon scans no app dir at all.
 
 Run: python sandbox-scripts/check_xfce.py
 """
 import ast
 import importlib.util
 import io
+import os
 import pathlib
 import subprocess
 import sys
@@ -272,9 +277,62 @@ try:
 except ET.ParseError as e:
     errors.append("menu spec is not valid XML: %s" % e)
 
+# 10. the menu spec has to be where garcon looks for it
+#
+#     garcon builds the path as "menus/" + prefix + "applications.menu" and
+#     searches g_get_user_config_dir() then g_get_system_config_dirs() --
+#     the *data* dirs are never searched for a .menu file.  The .desktop
+#     files are a different story: they are found in
+#     g_get_system_data_dirs() + "/applications", and only if the spec says
+#     <DefaultAppDirs/>.
+if not xfce.ENV.get("XDG_MENU_PREFIX"):
+    errors.append("XDG_MENU_PREFIX is empty -- garcon would look for "
+                  "menus/applications.menu")
+if xfce.MENU_NAME != xfce.ENV.get("XDG_MENU_PREFIX", "") + "applications.menu":
+    errors.append("MENU_NAME %r is not <prefix>applications.menu" % xfce.MENU_NAME)
+if not [d for d in ET.fromstring(xfce.MENU_XML).iter("DefaultAppDirs")]:
+    errors.append("menu spec has no <DefaultAppDirs/> -- garcon would scan no "
+                  "application directory and the menu would be empty")
+
+with tempfile.TemporaryDirectory() as tmp:
+    # relative paths: the XDG values are colon-separated, and a Windows path
+    # carries a drive letter of its own.
+    here = os.getcwd()
+    os.chdir(tmp)
+    try:
+        xfce.CONFIG_HOME = "config"
+        xfce.PREFIX = "prefix"
+        xfce.ENV = dict(xfce.ENV,
+                        XDG_CONFIG_HOME="config",
+                        XDG_CONFIG_DIRS="prefix/etc/xdg",
+                        XDG_DATA_DIRS="prefix/usr/share")
+        xfce.write_menu()
+
+        wanted = "menus/" + xfce.ENV["XDG_MENU_PREFIX"] + "applications.menu"
+        cfg_dirs = ([xfce.ENV["XDG_CONFIG_HOME"]]
+                    + xfce.ENV["XDG_CONFIG_DIRS"].split(":"))
+        for cfg in cfg_dirs:
+            if not cfg:
+                continue
+            if not (pathlib.Path(cfg) / wanted).exists():
+                errors.append("no menu spec at %s -- garcon looks for %r there"
+                              % (cfg, wanted))
+        for data in xfce.ENV["XDG_DATA_DIRS"].split(":"):
+            stray = pathlib.Path(data) / "menus" / xfce.MENU_NAME
+            if stray.exists():
+                errors.append("menu spec written to %s -- garcon never searches "
+                              "the data dirs for a .menu file" % stray)
+        app_dir = pathlib.Path(xfce.ENV["XDG_DATA_DIRS"].split(":")[0]) / "applications"
+        for name in xfce.APPS:
+            if not (app_dir / name).exists():
+                errors.append("no %s in %s -- <DefaultAppDirs/> would not find it"
+                              % (name, app_dir))
+    finally:
+        os.chdir(here)
+
 if errors:
     print("FAIL")
     for e in errors:
         print("  -", e)
     sys.exit(1)
-print("ok: xfce.py passes 9 static checks")
+print("ok: xfce.py passes 10 static checks")

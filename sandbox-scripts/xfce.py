@@ -108,9 +108,19 @@ PANEL_PROFILE = """<?xml version="1.0" encoding="UTF-8"?>
 # The Applications Menu is a garcon menu tree: it reads a .menu file and the
 # .desktop files it points at.  We write both, because the image has no menu
 # spec and no applications of its own.
+#
+# garcon looks for menus/<prefix>applications.menu, where the prefix is
+# $XDG_MENU_PREFIX (upstream's default is "xfce-").  It searches the *config*
+# dirs only -- $XDG_CONFIG_HOME first, then $XDG_CONFIG_DIRS -- so the file
+# goes in CONFIG_HOME/menus/.  <DefaultAppDirs/> is what makes garcon scan
+# $XDG_DATA_DIRS/applications for .desktop files; without it the menu loads
+# but stays empty.
+MENU_PREFIX = "xfce-"
+MENU_NAME = MENU_PREFIX + "applications.menu"
 MENU_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <Menu>
   <Name>Applications</Name>
+  <DefaultAppDirs/>
   <Include>
     <Category>TerminalEmulator</Category>
   </Include>
@@ -139,7 +149,7 @@ ENV["LD_LIBRARY_PATH"] = LIBDIR + ":" + PREFIX + "/lib/x86_64-linux-gnu"
 ENV["XDG_DATA_DIRS"] = "/usr/share:" + PREFIX + "/usr/share"
 ENV["XDG_CONFIG_DIRS"] = "/etc/xdg:" + PREFIX + "/etc/xdg"
 ENV["XDG_CONFIG_HOME"] = CONFIG_HOME
-ENV["XDG_MENU_PREFIX"] = "applications"
+ENV["XDG_MENU_PREFIX"] = MENU_PREFIX
 ENV["XDG_RUNTIME_DIR"] = "/tmp/runtime-JuiceMind"
 ENV["PATH"] = (PREFIX + "/usr/bin:" + LIBDIR + "/xfce4/xfconf:" + ENV["PATH"])
 
@@ -280,14 +290,16 @@ def write_panel_profile(path=None):
 
 
 def write_menu():
-    """A menu spec and two applications, so the Applications menu is not empty.
+    """A menu spec and three applications, so the Applications menu is not empty.
 
-    garcon looks for <XDG_MENU_PREFIX>.menu in the menus/ subdirectory of the
-    XDG config and data dirs; we write all of them, because which one wins
-    depends on the garcon build.
+    garcon resolves the spec as menus/<XDG_MENU_PREFIX>applications.menu, and
+    it looks in the *config* dirs only: $XDG_CONFIG_HOME first, then
+    $XDG_CONFIG_DIRS.  So the file goes in CONFIG_HOME/menus/ and, as a
+    fallback, in the vendor config dir.  The .desktop files go in
+    $XDG_DATA_DIRS/applications, which <DefaultAppDirs/> makes garcon scan.
     """
-    for base in (CONFIG_HOME, PREFIX + "/etc/xdg", PREFIX + "/usr/share"):
-        write_text(base + "/menus/applications.menu", MENU_XML)
+    for base in (CONFIG_HOME, PREFIX + "/etc/xdg"):
+        write_text(base + "/menus/" + MENU_NAME, MENU_XML)
     for name, (title, comment, command, categories) in APPS.items():
         write_text(PREFIX + "/usr/share/applications/" + name,
                    "[Desktop Entry]\n"
