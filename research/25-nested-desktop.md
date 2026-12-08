@@ -631,10 +631,25 @@ dimensions:    795x561 pixels (210x148 millimeters)
 That is fine on its own. The trouble is what was inside that screen.
 
 The client's own stream says so directly. Tapping the RFB bytes shows the browser sending
-`fb 00 03 1b 02 31 01 00` — **SetDesktopSize** (message type 251), width 0x031b = 795, height
-0x0231 = 561, one screen. The platform's own opcode `0x96` carries the same two numbers a few
-bytes later. So the canvas is not *displaying* a scaled screen; it is *asking for* that screen, and
-the X server is being resized to fit the canvas it was asked for.
+`fb 00 03 1b 02 31 01 00 00 00 00 00 00 00 00 03 1b 02 31 00 00 00 00` — **SetDesktopSize**
+(message type 251), width 0x031b = 795, height 0x0231 = 561, and one screen of 795×561 at 0,0.
+**EnableContinuousUpdates** (`96`, message type 150) carries the same two numbers twice more. So
+the canvas is not *displaying* a scaled screen; it is *asking for* that screen, and the X server is
+being resized to fit the canvas it was asked for.
+
+**SetDesktopSize is 24 bytes, and the two ends disagree about the two bytes after the height.**
+The RFB spec puts *flags* at offset 6 and *number-of-screens* at offset 7. noVNC writes flags=1,
+number-of-screens=0, and then one screen entry anyway. TigerVNC's `SMsgReader::readSetDesktopSize`
+reads offset 6 as the **screen count** and offset 7 as padding — the reverse of the spec — so it
+reads one screen out of the entry noVNC says it does not have. The two mistakes cancel, the stream
+stays in sync, and the server ends up with the layout we want: one screen, 795×561, at 0,0. A
+decoder that follows the *spec* instead will read zero screens, stop eight bytes in, and never see
+the messages that come after.
+
+**EnableContinuousUpdates** says the same thing again, and it is the stronger evidence because it
+repeats. The tap shows six of them: one at 1280×728 (the container's original screen), one more at
+1280×728, and then five at 795×561 — the canvas's size, repeated as the layout settles. noVNC
+sends one every time the canvas is resized, and the last five agree with the canvas.
 
 ### The chain, end to end
 
@@ -1196,6 +1211,10 @@ empty" is therefore not evidence that the server withheld anything.
   `xfce.py` re-publishes when `xsel` exits (it exits when it loses the selection), but it does not
   re-announce on a timer.
 
+Two more, from the client side of the same stream, are in "the client is noVNC" below: **every
+integer is big-endian**, and **`SetDesktopSize` is 24 bytes** because noVNC and TigerVNC disagree
+about the two bytes after the height.
+
 ### Watching the platform's own client do it
 
 Earlier sessions instrumented the RFB stream directly, and the IDE's display component was not
@@ -1279,6 +1298,94 @@ selection on the server's X display — but the platform's client only ever send
 `request`. Text that goes the other way travels as the legacy `ClientCutText`, so if you want to
 type into the container, use that message or type at the X server.
 
+## The client is noVNC
+
+**verified** — and worth knowing, because it turns "two mystery opcodes" into two standard RFB
+messages and gives us the client's source to read.
+
+The IDE page ships noVNC in its own bundle (`37ua57p_q4jhc.js`, served from `play.juicemind.com`),
+and the RFB bytes the browser sends match noVNC's writers byte for byte. The evidence is not just
+the message types; it is the *order* and the *arguments*:
+
+| what we see in the stream | noVNC's code |
+|---|---|
+| `SetEncodings` with 21 encodings, in noVNC's exact order, including `quality 6` and `compress 2` | `RFB.prototype._sendEncodings` |
+| `SetDesktopSize` at 24 bytes, always, with one screen entry it says it does not have | `RFB.messages.setDesktopSize` |
+| `EnableContinuousUpdates` at 10 bytes | `RFB.messages.enableContinuousUpdates` |
+| `ClientFence` echoing the server's fence payload | `RFB.messages.clientFence` |
+| `SetPixelFormat` with 32bpp and shifts 0/8/16 | `RFB.messages.pixelFormat` |
+
+noVNC's `core/encodings.js` also names the two pseudo-encodings the platform uses that TigerVNC
+does not list under those numbers, which is where the identification starts:
+
+```js
+pseudoEncodingVMwareCursor = 0x574d5664,   // "WMVd"
+pseudoEncodingExtendedClipboard = 0xC0A1E5CE,
+```
+
+`0xC0A1E5CE` is the UltraVNC extended clipboard — the same one TigerVNC spells
+`pseudoEncodingExtendedClipboard` in `common/rfb/encodings.h` — and it is in the list the client
+negotiates. So the extended clipboard is not a platform invention either; it is a standard
+pseudo-encoding that TigerVNC's server has implemented for years.
+
+### The whole client stream, decoded
+
+`tools/rfb-decode.py` walks the client→server bytes as a sequence of messages. With the
+`SetDesktopSize` branch fixed to TigerVNC's reading, the *entire* stream parses — no unknown types,
+no desync:
+
+```
+version                    RFB 003.008
+security                   type 1
+shared                     yes
+SetPixelFormat             bpp 32 depth 24 true-colour 255/255/255 shifts 0/8/16
+SetEncodings               21: CopyRect, Tight, TightPNG, ZRLE, JPEG, Hextile, RRE, Raw,
+                                 quality 6, compress 2, DesktopSize, LastRect, QEMUKeyEvent,
+                                 ExtendedDesktopSize, Xvp, Fence, ContinuousUpdates, DesktopName,
+                                 ExtendedClipboard, VMwareCursor, Cursor
+FramebufferUpdateRequest   incremental 0, 1280x728 at 0,0
+ClientFence                flags none, payload b'\x00'
+EnableContinuousUpdates    on, 1280x728 at 0,0
+ClientCutText              extended caps+request+peek+notify+provide, formats utf8
+SetDesktopSize             795x561, flags 0, 1 screens
+  screen                   795x561 at 0,0
+EnableContinuousUpdates    on, 1280x728 at 0,0
+EnableContinuousUpdates    on, 795x561 at 0,0     (×5)
+ClientFence                flags blockBefore, payload b'\x01'   (×145)
+ClientCutText              extended request, formats utf8
+```
+
+Two things in there are worth their own note.
+
+### The fences are congestion control
+
+The `ClientFence` messages are the reason a short session carries 145 of them. They are **not**
+synchronisation for the client's benefit; they are the server measuring round-trip time, and the
+client answering each ping.
+
+The exchange, from the server's side, in TigerVNC's own words:
+
+| step | message | bytes | where |
+|---|---|---|---|
+| 1 | the client advertises the Fence pseudo-encoding | −312 in `SetEncodings` | noVNC |
+| 2 | the server probes | ServerFence, flags `request` (1<<31), payload `0x00` | `VNCSConnectionST::supportsFence` |
+| 3 | the client answers | ClientFence, flags `none`, payload `0x00` | noVNC `_handleServerFenceMsg` |
+| 4 | the server pings when the client looks slow | ServerFence, flags `request\|blockBefore`, payload `0x01` | `VNCSConnectionST::fence` |
+| 5 | the client answers | ClientFence, flags `blockBefore`, payload `0x01` | noVNC `_handleServerFenceMsg` |
+
+Step 3's payload `0x00` is the "initial dummy fence" and step 5's payload `0x01` is the pong, which
+is where `congestion.gotPong()` gets its round-trip time. The flags word in the client's answer is
+the server's flags filtered down to `blockBefore|blockAfter`, which is why the client's fences never
+carry the `request` bit:
+
+```js
+// Filter out unsupported flags
+flags &= (1<<0) | (1<<1);
+```
+
+The layout is type, three padding bytes, a flags word, a payload length, the payload — which is why
+the fences are ten bytes rather than the eleven a length-prefixed message would be.
+
 ## Reproduce
 
 ```bash
@@ -1327,12 +1434,24 @@ with the text they carry:
   security                   type 1
   shared                     yes
   SetPixelFormat             bpp 32 depth 24 big-endian 0 true-colour 1 max 255/255/255 shifts 0/8/16
-  SetEncodings               21: [1, 7, -260, 16, 21, 5, 2, 0, -26, -254, -223, -224, -258, -308, -309, -312, -313, -307, …]
+  SetEncodings               21: ['CopyRect', 'Tight', 'TightPNG', 'ZRLE', 'JPEG', 'Hextile', 'RRE', 'Raw',
+                                 'quality 6', 'compress 2', 'DesktopSize', 'LastRect', 'QEMUKeyEvent',
+                                 'ExtendedDesktopSize', 'Xvp', 'Fence', 'ContinuousUpdates', 'DesktopName',
+                                 'ExtendedClipboard', 'VMwareCursor', 'Cursor']
   FramebufferUpdateRequest   incremental 0, 1280x728 at 0,0
-  platform update request?   00 00 00 00 00 00 00 01 00
-  platform update request    01 00 00 00 00 05 00 02 d8
+  ClientFence                flags none, payload b'\x00'
+  EnableContinuousUpdates    on, 1280x728 at 0,0
   ClientCutText              extended caps+request+peek+notify+provide, formats utf8, 8 bytes
-  SetDesktopSize             795x561, flags 1, 0 screens
+  SetDesktopSize             795x561, flags 0, 1 screens
+    screen                   795x561 at 0,0
+  EnableContinuousUpdates    on, 1280x728 at 0,0
+  EnableContinuousUpdates    on, 795x561 at 0,0
+  EnableContinuousUpdates    on, 795x561 at 0,0
+  EnableContinuousUpdates    on, 795x561 at 0,0
+  EnableContinuousUpdates    on, 795x561 at 0,0
+  EnableContinuousUpdates    on, 795x561 at 0,0
+  ClientFence                flags blockBefore, payload b'\x01'
+  … 145 of those …
   ClientCutText              extended request, formats utf8, 4 bytes
 == server -> client (125369 bytes)
   caps+request+peek+notify+provide formats utf8, 8 bytes
@@ -1341,11 +1460,13 @@ with the text they carry:
       clipboard: ['JuiceMind XFCE nested desktop is up on :2\x00']
 ```
 
-The sequential walk of the client's stream goes off the rails after `SetDesktopSize` — the
-platform's own 10-byte opcodes are not standard RFB, so the grammar stops there. The extended
-messages are recovered by scanning for the marker instead of walking the grammar, which is why the
-`caps` and the `request` both appear in the output even though the walk has already lost its
-place.
+The sequential walk of the client's stream parses **all the way through** — every message, no
+unknown types, no desync. It used to derail after `SetDesktopSize`, which is what the earlier
+version of this note said; the reason was the 24-byte `SetDesktopSize` described above, and the
+two ten-byte opcodes that were thought to be platform-specific but are ordinary RFB.
+
+The server's side is still recovered by *scanning* rather than walking, because the bulk of it is
+framebuffer updates, which are a grammar of their own and carry nothing we want.
 
 `tools/upload.js` writes **twice** on purpose: the file store (what the runner reads) and the
 collab doc (what the IDE and `fileOperations.getFile` read). Uploading only the store is why an
@@ -1451,6 +1572,15 @@ platform's bus instead of ours.
   every bit set (`0x1f`), so a decoder that tests `action == 0x10` for a provide tries to inflate
   a list of sizes as if it were a zlib stream. Upstream's own dispatch is `action & caps` first,
   then `action == provide`.
+- **`SetDesktopSize` is 24 bytes, and noVNC and TigerVNC disagree about the layout.** noVNC writes
+  flags=1, number-of-screens=0, and then one screen entry anyway; TigerVNC reads offset 6 as the
+  screen count and offset 7 as padding — the reverse of the spec. The mistakes cancel, but a
+  decoder that follows the spec reads zero screens, stops eight bytes in, and never sees the
+  messages after it.
+- **`0xf8` and `0x96` are standard RFB.** They are ClientFence (248) and EnableContinuousUpdates
+  (150), because the platform's browser client is noVNC. An earlier note here called them
+  platform-specific opcodes; that was wrong. The 145 fences in a session are the server's
+  congestion-control pings, and the client answers each one.
 - **The file that runs is the file-store copy**, not the editor buffer
   ([24-graphics-desktop.md](24-graphics-desktop.md#the-file-that-runs-is-the-file-store-copy-not-the-editor-buffer)).
   Upload with the raw `/upload/file` route *and* write the collab doc, or the next run picks up the
