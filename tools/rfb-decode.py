@@ -31,6 +31,29 @@ ACTIONS = {0x01: "caps", 0x02: "request", 0x04: "peek",
 FORMATS = {0x0001: "utf8", 0x0002: "rtf", 0x0004: "html",
            0x0008: "dib", 0x0010: "files"}
 
+# The platform's browser client is noVNC, so the encodings it negotiates are
+# noVNC's list.  TigerVNC's common/rfb/encodings.h has the pseudo-encodings.
+ENCODINGS = {
+    0: "Raw", 1: "CopyRect", 2: "RRE", 5: "Hextile", 7: "Tight",
+    16: "ZRLE", 21: "JPEG", -260: "TightPNG",
+    -223: "DesktopSize", -224: "LastRect", -239: "Cursor",
+    -258: "QEMUKeyEvent", -307: "DesktopName", -308: "ExtendedDesktopSize",
+    -309: "Xvp", -312: "Fence", -313: "ContinuousUpdates",
+    -1063131698: "ExtendedClipboard", 1464686180: "VMwareCursor",
+}
+
+
+def encoding_names(nums):
+    names = []
+    for n in nums:
+        if -32 <= n <= -23:
+            names.append("quality %d" % (n + 32))
+        elif -256 <= n <= -247:
+            names.append("compress %d" % (n + 256))
+        else:
+            names.append(ENCODINGS.get(n, "?%d" % n))
+    return names
+
 
 def action_names(action):
     """The action byte is a bitmask and upstream tests the bits in order, so
@@ -38,10 +61,8 @@ def action_names(action):
     names = [name for bit, name in ACTIONS.items() if action & bit]
     return "+".join(names) or "action 0x%02x" % action
 
-# The platform uses two message types of its own, both 10 bytes long: 0x96
-# carries a full-screen update request (1280x728) and 0xf8 repeats.  The
-# payload layout of both is not identified yet.
-PLATFORM_TYPES = {0xf8: "platform update request?", 0x96: "platform update request"}
+# The platform's browser client is noVNC, so its messages are standard RFB:
+# 150 is EnableContinuousUpdates and 248 is ClientFence.
 
 
 def u16(b, o):
@@ -88,7 +109,7 @@ def parse_client(b):
         elif t == 2:                                   # SetEncodings
             n = u16(b, i + 2)
             enc = [s32(b, i + 4 + 4 * k) for k in range(n)]
-            out.append(("SetEncodings", "%d: %s" % (n, enc)))
+            out.append(("SetEncodings", "%d: %s" % (n, encoding_names(enc))))
             i += 4 + 4 * n
         elif t == 3:                                   # FramebufferUpdateRequest
             out.append(("FramebufferUpdateRequest",
@@ -117,13 +138,29 @@ def parse_client(b):
                 out.append(("ClientCutText", "%d bytes" % ln))
                 i += 8 + ln
         elif t == 251:                                 # SetDesktopSize
+            # TigerVNC reads the byte at offset 6 as the *screen count* and
+            # the one at offset 7 as padding -- the reverse of the spec, and
+            # exactly what noVNC's 24-byte message lines up with.
+            screens = b[i + 6]
             out.append(("SetDesktopSize",
                         "%dx%d, flags %d, %d screens"
-                        % (u16(b, i + 2), u16(b, i + 4), b[i + 6], b[i + 7])))
-            i += 8 + 16 * b[i + 7]
-        elif t in PLATFORM_TYPES:
-            out.append((PLATFORM_TYPES[t], b[i + 1:i + 10].hex(" ")))
+                        % (u16(b, i + 2), u16(b, i + 4), b[i + 7], screens)))
+            if screens:
+                out.append(("  screen", "%dx%d at %d,%d"
+                            % (u16(b, i + 16), u16(b, i + 18),
+                               u16(b, i + 12), u16(b, i + 14))))
+            i += 8 + 16 * screens
+        elif t == 150:                                 # EnableContinuousUpdates
+            out.append(("EnableContinuousUpdates",
+                        "%s, %dx%d at %d,%d"
+                        % ("on" if b[i + 1] else "off", u16(b, i + 6), u16(b, i + 8),
+                           u16(b, i + 2), u16(b, i + 4))))
             i += 10
+        elif t == 248:                                 # ClientFence
+            n = b[i + 8]
+            out.append(("ClientFence",
+                        "length %d, %r" % (u32(b, i + 4), b[i + 9:i + 9 + n])))
+            i += 9 + n
         else:
             out.append(("unknown type 0x%02x" % t, b[i + 1:i + 11].hex(" ")))
             break
@@ -206,8 +243,16 @@ def selftest():
               bytes([2, 0]) + (21).to_bytes(2, "big") + b"\x00" * 84 +
               bytes([3, 0]) + (0).to_bytes(2, "big") + (0).to_bytes(2, "big") +
               (1280).to_bytes(2, "big") + (728).to_bytes(2, "big") +
+              # SetDesktopSize as noVNC writes it: 24 bytes, always one
+              # screen entry even though it says "number of screens: 0"
               bytes([251, 0]) + (795).to_bytes(2, "big") + (561).to_bytes(2, "big") +
-              bytes([1, 0]) +
+              bytes([1, 0]) + b"\x00" * 4 + b"\x00" * 4 +
+              (795).to_bytes(2, "big") + (561).to_bytes(2, "big") + b"\x00" * 4 +
+              # EnableContinuousUpdates(on, 0, 0, 795x561)
+              bytes([150, 1]) + b"\x00" * 4 + (795).to_bytes(2, "big") +
+              (561).to_bytes(2, "big") +
+              # ClientFence: length 0
+              bytes([248, 0, 0, 0]) + b"\x00" * 4 + bytes([0]) +
               bytes([6, 0, 0, 0]) + ((-4) & 0xffffffff).to_bytes(4, "big") +
               (0x02000001).to_bytes(4, "big"))
     msgs = parse_client(stream)
@@ -216,11 +261,15 @@ def selftest():
     assert "SetPixelFormat" in kinds and "SetEncodings" in kinds, kinds
     assert "FramebufferUpdateRequest" in kinds, kinds
     assert "SetDesktopSize" in kinds, kinds
+    assert "EnableContinuousUpdates" in kinds, kinds
+    assert "ClientFence" in kinds, kinds
     assert "ClientCutText" in kinds, kinds
     cut = [m for m in msgs if m[0] == "ClientCutText"][0]
     assert "request" in cut[1] and "utf8" in cut[1], cut
     size = [m for m in msgs if m[0] == "SetDesktopSize"][0]
     assert "795x561" in size[1], size
+    screen = [m for m in msgs if m[0] == "  screen"][0]
+    assert "795x561 at 0,0" in screen[1], screen
 
     # A provide: flags 0x10000001, one deflated UTF-8 chunk.
     text = b"hello clipboard"
