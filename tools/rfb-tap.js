@@ -12,6 +12,8 @@
 //                      stream, decoded (the framebuffer updates are noise, so
 //                      only these are kept)
 // window.__rfb.dump() -> {"out": "<base64>", "in": "<base64>", "ext": [...]}
+// window.__rfb.send(bytes) -> inject raw RFB bytes into the client's stream
+// window.__rfb.selftest() -> check the message builders
 //
 // ponytail: the server's stream is kept whole (a few MB for a static desktop);
 // swap it for a ring buffer if a session ever runs long enough to matter.
@@ -109,6 +111,11 @@
     if (dir === 'in') scan();
   };
 
+  // the socket that carried the RFB frames: the one to push client -> server
+  // bytes onto, so the X server sees them as if the platform's own client
+  // had sent them
+  let vncSocket = null;
+
   const WebSocket = window.WebSocket;
   window.WebSocket = function (url, protocols) {
     const ws = new WebSocket(url, protocols);
@@ -117,7 +124,10 @@
       if (typeof data === 'string') {
         try {
           const j = JSON.parse(data);
-          if (j.type === 'VNC_DATA' && j.data) feed('out', unb64(j.data));
+          if (j.type === 'VNC_DATA' && j.data) {
+            vncSocket = ws;
+            feed('out', unb64(j.data));
+          }
         } catch (e) { /* not ours */ }
       }
       return send(data);
@@ -126,7 +136,10 @@
       if (typeof e.data === 'string') {
         try {
           const j = JSON.parse(e.data);
-          if (j.type === 'VNC_DATA' && j.data) feed('in', unb64(j.data));
+          if (j.type === 'VNC_DATA' && j.data) {
+            vncSocket = ws;
+            feed('in', unb64(j.data));
+          }
         } catch (err) { /* not ours */ }
       }
     });
@@ -140,4 +153,37 @@
     in: toB64(flat('in')),
     ext: tap.ext,
   });
+
+  // --- builders for the messages we push into the client -> server stream ---
+
+  const be32 = (n) => [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+
+  // legacy ClientCutText (type 6): three pad bytes, a big-endian length, the
+  // text.  A negative length would mean "extended", so keep this short.
+  const clientCutText = (text) => {
+    const t = new TextEncoder().encode(text);
+    const out = new Uint8Array(8 + t.length);
+    out[0] = 6;
+    out.set(be32(t.length), 4);
+    out.set(t, 8);
+    return out;
+  };
+
+  tap.clientCutText = clientCutText;
+
+  // push raw RFB bytes into the client's stream: the relay forwards them to
+  // the X server as if the platform's client had sent them
+  tap.send = (bytes) => {
+    if (!vncSocket) throw new Error('no RFB socket seen yet');
+    const u = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+    vncSocket.send(JSON.stringify({type: 'VNC_DATA', data: toB64(u)}));
+    return u.length;
+  };
+
+  tap.selftest = () => {
+    const hex = (b) => Array.from(b).map((x) => x.toString(16).padStart(2, '0')).join(' ');
+    const want = '06 00 00 00 00 00 00 02 41 42';
+    const got = hex(clientCutText('AB'));
+    return {ok: got === want, got, want};
+  };
 })();
