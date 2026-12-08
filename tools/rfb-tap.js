@@ -11,6 +11,7 @@
 // window.__rfb.ext  -- the extended-clipboard messages found in the server's
 //                      stream, decoded (the framebuffer updates are noise, so
 //                      only these are kept)
+// window.__rfb.term -- the container's stdout, when it rides the same socket
 // window.__rfb.dump() -> {"out": "<base64>", "in": "<base64>", "ext": [...]}
 // window.__rfb.send(bytes) -> inject raw RFB bytes into the client's stream
 // window.__rfb.selftest() -> check the message builders
@@ -19,7 +20,7 @@
 // swap it for a ring buffer if a session ever runs long enough to matter.
 
 (() => {
-  const tap = (window.__rfb = {out: [], in: [], ext: [], scanFrom: 0});
+  const tap = (window.__rfb = {out: [], in: [], ext: [], term: [], scanFrom: 0});
 
   const unb64 = (s) => {
     const raw = atob(s);
@@ -140,6 +141,8 @@
             vncSocket = ws;
             feed('in', unb64(j.data));
           }
+          // the runner's stdout, on the same socket as the RFB stream
+          if (j.type === 'TERMINAL_MESSAGE' && j.message) tap.term.push(j.message);
         } catch (err) { /* not ours */ }
       }
     });
@@ -152,6 +155,7 @@
     out: toB64(flat('out')),
     in: toB64(flat('in')),
     ext: tap.ext,
+    term: tap.term.join(''),
   });
 
   // --- builders for the messages we push into the client -> server stream ---
