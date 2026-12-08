@@ -31,6 +31,14 @@ around.
      and the desktop background is lost), and builds property paths that
      xfconfd can parse -- a path with "//" in it segfaults the daemon and
      every client falls back to its defaults, silently.
+ 14. The file manager's menu entry is valid and names the copy under
+     /opt/xfce -- the deb's own "Exec=thunar %F" only works because the
+     panel's PATH happens to have our prefix in it.
+ 15. Its D-Bus service file names our copy too: the deb's says
+     "/usr/bin/Thunar", and /usr is read-only and has no Thunar in it.
+ 16. The tarball ships the file manager, its data and the two libraries it
+     needs that the image does not have (libnotify4, libthunarx-3-0), and
+     the deb really does ship the binary and the icon we refer to.
 
 Run: python sandbox-scripts/check_xfce.py
 """
@@ -501,9 +509,91 @@ try:
 except Exception as e:                        # noqa: BLE001 - report, do not crash
     errors.append("could not check the deb's themes: %s" % e)
 
+def deb_names_any(data):
+    """Every file name in a .deb, whatever its payload is compressed with."""
+    try:
+        return deb_names(data)
+    except Exception:                        # noqa: BLE001 - zstd payload
+        script = HERE.parent / ".work" / "tarls.js"
+        if not script.exists():
+            raise
+        with tempfile.NamedTemporaryFile(suffix=".deb", delete=False) as fh:
+            fh.write(data)
+            deb_path = fh.name
+        out = subprocess.run(["node", str(script), deb_path],
+                             check=True, capture_output=True, text=True)
+        names = []
+        for line in out.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("f "):
+                names.append(line[2:].split(" (")[0])
+        return names
+
+
+# 14. the file manager's menu entry
+#
+#     The deb's own .desktop says "Exec=thunar %F", which works only because
+#     the panel's PATH happens to have our prefix in it.  We write our own
+#     with an absolute path instead.  It also has to carry a category the
+#     menu spec includes, or garcon loads the entry and hides it.
+desktop = {}
+for line in xfce.THUNAR_DESKTOP.splitlines():
+    if "=" in line:
+        key, value = line.split("=", 1)
+        desktop[key] = value
+if desktop.get("Type") != "Application":
+    errors.append("the thunar entry is not an Application")
+if not desktop.get("Exec", "").startswith(xfce.PREFIX + "/"):
+    errors.append("the thunar entry runs %r -- it has to be the copy under %s"
+                  % (desktop.get("Exec"), xfce.PREFIX))
+if not desktop.get("Icon"):
+    errors.append("the thunar entry has no icon")
+menu_cats = [c.text for c in ET.fromstring(xfce.MENU_XML).iter("Category")]
+# An entry shows up if it carries one of the menu spec's categories -- and
+# only once, so it must not match two of them.
+matched = [c.strip() for c in desktop.get("Categories", "").split(";")
+           if c.strip() and c.strip() in menu_cats]
+if not matched:
+    errors.append("the thunar entry is in none of the menu spec's categories "
+                  "%r -- garcon would hide it" % menu_cats)
+if len(matched) > 1:
+    errors.append("the thunar entry matches %r -- garcon would list it twice"
+                  % matched)
+
+# 15. the D-Bus service file
+service = dict(l.split("=", 1) for l in xfce.THUNAR_SERVICE.splitlines() if "=" in l)
+if service.get("Name") != "org.freedesktop.FileManager1":
+    errors.append("the thunar D-Bus service does not own "
+                  "org.freedesktop.FileManager1")
+if not service.get("Exec", "").startswith(xfce.PREFIX + "/"):
+    errors.append("the thunar D-Bus service runs %r -- /usr is read-only and "
+                  "has no Thunar in it" % service.get("Exec"))
+
+# 16. the tarball has to carry the file manager and what it links against
+#
+#     The image has GTK3, glib, cairo, pango, atk, gdk-pixbuf, gudev, ICE
+#     and SM.  It does not have libnotify4 or libthunarx-3-0, and it has no
+#     thunar at all.
+for fragment in ("thunar_", "thunar-data_", "libthunarx-3-0_", "libnotify4_"):
+    if tarball_deb(fragment) is None:
+        errors.append("the tarball has no %s deb -- the file manager cannot "
+                      "run without it" % fragment)
+try:
+    deb = tarball_deb("thunar_")
+    if deb is not None and "./usr/bin/thunar" not in deb_names_any(deb):
+        errors.append("the thunar deb does not ship /usr/bin/thunar")
+    deb = tarball_deb("thunar-data_")
+    if deb is not None:
+        icons = [n for n in deb_names_any(deb) if n.endswith("org.xfce.thunar.png")]
+        if not icons:
+            errors.append("thunar-data ships no org.xfce.thunar.png -- the menu "
+                          "entry would have no icon")
+except Exception as e:                        # noqa: BLE001 - report, do not crash
+    errors.append("could not look inside the thunar debs: %s" % e)
+
 if errors:
     print("FAIL")
     for e in errors:
         print("  -", e)
     sys.exit(1)
-print("ok: xfce.py passes 13 static checks")
+print("ok: xfce.py passes 16 static checks")

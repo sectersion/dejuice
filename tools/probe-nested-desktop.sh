@@ -68,6 +68,18 @@ xterm -bg "#0d1117" -fg "#c9d1d9" -fa Monospace -fs 11 &
 sleep 4
 wmctrl -l 2>&1
 
+echo "=== the file manager: is everything it links against there? ==="
+ls -l /root/JuiceMind/project/xfce-debs.tar.gz 2>&1
+ls /opt/xfce/usr/share/applications/ 2>&1
+ldd /opt/xfce/usr/bin/thunar 2>&1 | grep -i "not found" || echo "all libraries found"
+
+echo "=== launch the file manager from the desktop ==="
+/opt/xfce/usr/bin/thunar 2>/tmp/thunar.log &
+sleep 8
+echo "--- thunar's log ---"
+cat /tmp/thunar.log
+wmctrl -l 2>&1
+
 echo "=== screenshot of :2 (base64 follows) ==="
 ffmpeg -hide_banner -loglevel error -f x11grab -video_size 1280x728 \
   -i :2 -frames:v 1 -y /tmp/shot.png 2>&1

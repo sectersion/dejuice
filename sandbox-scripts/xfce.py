@@ -1,8 +1,8 @@
 """XFCE 4.16 running fullscreen inside the JuiceMind graphics container.
 
-The image has no XFCE and no network to fetch it, so we ship it: 25 Ubuntu
-debs (xfwm4, xfce4-panel, and the runtime libraries the image is missing)
-as one tarball in the project, extracted to /opt/xfce and run with
+The image has no XFCE and no network to fetch it, so we ship it: 29 Ubuntu
+debs (xfwm4, xfce4-panel, thunar, and the runtime libraries the image is
+missing) as one tarball in the project, extracted to /opt/xfce and run with
 LD_LIBRARY_PATH.  Nothing is installed -- dpkg-deb -x just unpacks.
 
 Then the nested-X trick from nested.py shows it on the platform's canvas:
@@ -192,6 +192,31 @@ APPS = {
         'xmessage -bg "#1f2a36" -fg "#d7e0ea" "JuiceMind nested XFCE desktop"',
         "System;"),
 }
+
+# The file manager.  The image has GTK3, so thunar runs; the only library it
+# needs that the image does not have is libnotify4, which is in the tarball.
+#
+# Two files out of the deb name paths we cannot use, so we replace both:
+#
+#   the .desktop file says "Exec=thunar %F", which works only because the
+#   panel's PATH has our prefix in it -- true, but an absolute path is one
+#   less thing to get wrong.  The icon (org.xfce.thunar) is in the deb.
+#   the D-Bus service file says "Exec=/usr/bin/Thunar", and /usr is
+#   read-only and has no Thunar in it, so the activation would fail.
+THUNAR = PREFIX + "/usr/bin/thunar"
+THUNAR_DESKTOP = """[Desktop Entry]
+Type=Application
+Name=File Manager
+Comment=Browse the filesystem
+Exec=%s
+Icon=org.xfce.thunar
+Terminal=false
+Categories=System;Utility;GTK;FileTools;FileManager;
+""" % THUNAR
+THUNAR_SERVICE = """[D-BUS Service]
+Name=org.freedesktop.FileManager1
+Exec=%s --gapplication-service
+""" % THUNAR
 
 ENV = dict(os.environ)
 ENV["LD_LIBRARY_PATH"] = LIBDIR + ":" + PREFIX + "/lib/x86_64-linux-gnu"
@@ -385,6 +410,18 @@ def write_menu():
                    "Categories=%s\n" % (title, comment, command, categories))
 
 
+def write_thunar():
+    """Point the file manager's menu entry and D-Bus service at our copy.
+
+    Both files come out of the deb with absolute paths into the read-only
+    /usr, so we replace them with ones that name the copy under /opt/xfce.
+    """
+    write_text(PREFIX + "/usr/share/applications/thunar.desktop",
+               THUNAR_DESKTOP)
+    write_text(PREFIX + "/usr/share/dbus-1/services/"
+               "org.xfce.Thunar.FileManager1.service", THUNAR_SERVICE)
+
+
 def start_dbus():
     """A private session bus, so xfconfd can own org.xfce.Xfconf."""
     os.makedirs(ENV["XDG_RUNTIME_DIR"], exist_ok=True)
@@ -424,6 +461,8 @@ def main(after_start=None):
     write_panel_profile()
     write_xfwm4_profile()
     write_menu()
+    if os.path.exists(THUNAR):
+        write_thunar()
 
     start_dbus()
 
