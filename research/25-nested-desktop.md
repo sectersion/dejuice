@@ -809,8 +809,9 @@ if (this._viewOnly) return !0;
 this.dispatchEvent(new CustomEvent("clipboard", {detail: {text: t}}))
 
 // extended: a ServerCutText with a negative length
-//   0x01000000 notify -> ask for the data
-//   0x10000000 provide -> inflate it and dispatch
+//   0x01000000 caps   -> say what we can do
+//   0x08000000 notify -> the clipboard changed
+//   0x10000000 provide -> here is the text, deflated
 tL.messages.extendedClipboardRequest(this._sock, [1])
 ```
 
@@ -822,38 +823,92 @@ tL.messages.extendedClipboardCaps(this._sock,
   {extendedClipboardFormatText: 0})
 ```
 
-The last of those, `0x10000000`, is **Provide**. TigerVNC's rule (upstream
-`common/rfb/SConnection.cxx`) is that the server sends the text unsolicited **only to a client that
-has Provide**; for anyone else it sends a notify — a ServerCutText whose length field is −4 —
-carrying no data, and waits for the client to ask. `sendClipboardData()` falls back to the legacy
-ServerCutText only for a client without Provide.
+Those five are TigerVNC's `clipboardTypes.h` values: Caps, Request, Peek, Notify, Provide. The
+browser's client offers **all five**, and the one size it sends after them is `0`.
+
+### Running the browser's side of the exchange by hand
+
+The browser's client is not merely *like* the platform's client — we can be it.
+`sandbox-scripts/diag-extclip.py` speaks the extended clipboard with the same bytes the platform's
+JavaScript sends, and against the same `:1`:
+
+```
+=== what the legacy client gets ===
+  18 bytes: b'\x03\x00\x00\x00\x00\x00\x00\nCLIP-EXT-1'
+  the marker is in there: True
+
+=== what the browser's client gets ===
+  extended caps, flags 0x1f000001
+    the server's sizes: [0]
+  extended notify, flags 0x08000001
+    -> sent the browser's request
+  extended provide, flags 0x10000001
+    payload head: 10000001789c626060e076f6f10cd0758d08d13564000000
+    deflated payload: 23 bytes
+    text: 'CLIP-EXT-1\x00'
+```
+
+So the browser's leg is three messages, not one:
+
+| step | who | bytes |
+|---|---|---|
+| caps | client → server | `06 00 00 00 ff ff ff f8` + `1f 00 00 01` + `00 00 00 00` |
+| caps | server → client | `03 00 00 00 f8 ff ff ff` + `1f 00 00 01` + `00 00 00 00` |
+| notify | server → client | `03 00 00 00 fc ff ff ff` + `08 00 00 01` |
+| request | client → server | `06 00 00 00 fc ff ff ff` + `02 00 00 01` |
+| provide | server → client | `03 00 00 00 e5 ff ff ff` + `10 00 00 01` + a zlib stream |
+
+Reading the caps message: the message type is 6 (ClientCutText) or 3 (ServerCutText), three pad
+bytes, and then a **signed** length. A negative length means "extended", and the payload starts
+with the same 4-byte flags word the actions are read from — the actions are the **top byte**, the
+formats are the **low** ones. `1f` is all five actions at once; the server's own caps answer
+mirrors the client's, down to the size of `0`.
+
+**The size of 0 is the interesting part.** Upstream `common/rfb/CConnection.cxx` reads a size of 0
+as *notify only*: the peer may announce that the clipboard changed, but must not push the text
+unsolicited. The browser's client sends `{extendedClipboardFormatText: 0}`, so the server does not
+push. Upstream `common/rfb/SConnection.cxx`, `announceClipboard()`, only attempts an unsolicited
+transfer when the size limit the **client** advertised is greater than zero; otherwise it falls
+through to `writeClipboardNotify(clipboardUTF8)`. So the server sends a **notify**, the browser
+replies with a **request**, and only then does the server send the **provide**. The earlier
+reading of TigerVNC's rule — "the text goes out unsolicited to any client with Provide" — is true
+of the *capability* but not of the *limit*: the capability says the client can take the data, the
+limit says how much, and `0` means "ask me first".
 
 So the two observers in the probe differ by design, and both behaviours are accounted for:
 
 | client | capabilities | what the server sends |
 |---|---|---|
 | our raw client | none — plain RFB 3.8 | the **legacy** ServerCutText, with the text in it |
-| the platform's browser client | Notify, Request, Peek, **Provide** | an **extended** notify, then a deflated provide when it asks |
+| the platform's browser client | Caps, Request, Peek, Notify, Provide, size 0 | an **extended notify**, then a **deflated provide** once it asks |
 
 That also explains the odd result that TigerVNC's own `vncviewer` showed nothing: the vncviewer
 speaks the extended clipboard, and in TigerVNC it is **`vncconfig`**, not the vncviewer, that puts
 the text on your local X clipboard — and `vncconfig` was not running. "The viewer's clipboard is
 empty" is therefore not evidence that the server withheld anything.
 
-### What is not closed yet
+### Two details that bite when you decode this yourself
 
-We have not watched the server→browser message itself. The sessions we instrumented had the IDE's
-display component unmounted, so the browser's RFB client never sent its version string and the
-stream stopped after `RFB 003.008\n` — the first frame arrives, the handshake does not continue.
-
-Two things to remember when it is:
-
+- **The provide payload is zlib-deflated, and the stream is flushed rather than finished.**
+  `zlib.decompress()` fails on it with `Error -5 while decompressing data: incomplete or truncated
+  stream`; a `zlib.decompressobj()` hands back what it has. The browser's pako does the same, which
+  is why the platform's client can read it and a strict zlib call cannot. The inflated bytes are
+  `[u32 length][text][NUL]`, and the length counts the terminator (10 for `CLIP-EXT-1`).
 - **A selection is announced on change, not on request.** A clipboard published before the
   browser's client is connected is never announced; the owner has to re-take the selection.
   `xfce.py` re-publishes when `xsel` exits (it exits when it loses the selection), but it does not
   re-announce on a timer.
-- **The extended provide is zlib-deflated**, so searching the raw stream for the marker fails;
-  inflate it first.
+
+### What is not closed yet
+
+We have not watched the **platform's own** browser client do that exchange — the sessions we
+instrumented had the IDE's display component unmounted, so the browser's RFB client never sent its
+version string and the stream stopped after `RFB 003.008\n` — the first frame arrives, the
+handshake does not continue.
+
+What we have closed is the protocol: the bytes above are the platform's client's bytes, and the
+server answers them exactly as it answers the platform's. The remaining gap is only that the
+platform's JavaScript is not the one driving them.
 
 ## Reproduce
 
@@ -869,7 +924,11 @@ node tools/upload.js .work/xfce-debs.tar.gz xfce-debs.tar.gz
 node tools/upload.js sandbox-scripts/xfce.py main.py
 # 4. the static check, which needs no container
 python sandbox-scripts/check_xfce.py
-# 5. Run in the browser, then drive the canvas:
+# 5. the clipboard probe, which speaks the extended clipboard with the same
+#    bytes the platform's browser client sends -- so what it prints is the
+#    browser's view of the server's clipboard
+node tools/upload.js sandbox-scripts/diag-extclip.py main.py
+# 6. Run in the browser, then drive the canvas:
 #    click the Applications button, click Terminal, type into the xterm
 #    (the click coordinates are in "the menu works over the wire" above)
 ```
