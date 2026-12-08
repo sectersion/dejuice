@@ -140,8 +140,8 @@ server's RFB banner and replies with RFB messages of its own over the same `VNC_
 | `00 00 00 00 20 18 00 01 00 ff 00 ff 00 ff 00 08 10 00 00 00` | SetPixelFormat (20 bytes: bpp 32, depth 24, true-colour, 255/255/255, **shifts 0/8/16**) |
 | `02 00 00 15 …` (88 bytes) | SetEncodings — 21 encodings |
 | `03 00 00 00 00 00 05 00 02 d8` | FramebufferUpdateRequest — x 0, y 0, **w 1280, h 728** |
-| `f8 00 00 00 00 00 00 01 01 01` (145×) | platform opcode `0xf8` — 10 bytes, not a standard RFB type |
-| `96 01 00 00 00 00 05 00 02 d8` | platform opcode `0x96` — 10 bytes, carries the screen size (1280×728) |
+| `f8 00 00 00 00 00 00 01 01 01` (145×) | **ClientFence** (type 248) — 10 bytes, the server's congestion ping, answered |
+| `96 01 00 00 00 00 05 00 02 d8` | **EnableContinuousUpdates** (type 150) — 10 bytes, carries the screen size (1280×728) |
 | `fb 00 03 1b 02 31 …` | **SetDesktopSize** (type 251) — 795×561, flags 1, 0 screens |
 | `06 00 00 00 ff ff ff f8 1f 00 00 01 00 00 00 00` | ClientCutText, extended — the clipboard **caps** |
 | `06 00 00 00 ff ff ff fc 02 00 00 01` | ClientCutText, extended — the clipboard **request** |
@@ -149,11 +149,46 @@ server's RFB banner and replies with RFB messages of its own over the same `VNC_
 The **shifts** in SetPixelFormat are three **bytes**, not three words: `00 08 10` is red 0, green 8,
 blue 16. (An earlier note in this repo read them as 16/8/0, which is wrong.)
 
-**The two platform opcodes** `0xf8` and `0x96` are **not** standard RFB message types — 248 and 150
-are not in the protocol, and 0xf8 is definitely not a KeyEvent. Both are exactly 10 bytes. `0x96`
-carries the screen size: `96 01 00 00 00 00 05 00 02 d8` holds 1280×728, and in a later session
-`96 01 00 00 00 00 03 1b 02 31` holds 795×561, the canvas's size. `0xf8` repeats byte-identically
-(`f8 00 00 00 00 00 00 01 01 01`) and its layout is still unidentified.
+**`0xf8` and `0x96` are standard RFB, not platform opcodes.** An earlier note here claimed
+otherwise; it was wrong, and the correction is worth keeping because it explains the whole stream.
+The platform's browser client is [noVNC](https://github.com/novnc/novnc), and both message types
+are in TigerVNC's `common/rfb/msgTypes.h`:
+
+```cpp
+const int msgTypeEnableContinuousUpdates = 150;   // client -> server
+const int msgTypeClientFence = 248;               // client -> server
+const int msgTypeSetDesktopSize = 251;
+```
+
+`0x96` is **EnableContinuousUpdates**: type, enable, x, y, w, h — ten bytes, and it carries the
+screen size (`96 01 00 00 00 00 05 00 02 d8` = 1280×728; `96 01 00 00 00 00 03 1b 02 31` =
+795×561, the canvas's size).
+
+`0xf8` is a **ClientFence**: type, three padding bytes, a flags word, a payload length, the
+payload. The bytes above are `f8 | 00 00 00 | 00 00 00 01 | 01 | 01` — flags `0x00000001`
+(blockBefore), a one-byte payload, that payload being `0x01`. They are the client's answers to the
+server's **congestion-control pings**, which is what makes them so numerous (145 in one session).
+The exchange, from TigerVNC's side:
+
+| Step | Message | Bytes | Source |
+|---|---|---|---|
+| 1 | the client advertises the Fence pseudo-encoding | `SetEncodings` includes −312 | noVNC `core/rfb.js` |
+| 2 | the server probes | ServerFence, flags `request` (1<<31), payload `0x00` | `VNCSConnectionST::supportsFence` |
+| 3 | the client answers | ClientFence, flags `none`, payload `0x00` | noVNC `_handleServerFenceMsg` |
+| 4 | the server pings when the client looks slow | ServerFence, flags `request\|blockBefore`, payload `0x01` | `VNCSConnectionST::fence` / the congestion timer |
+| 5 | the client answers | ClientFence, flags `blockBefore`, payload `0x01` | noVNC `_handleServerFenceMsg` |
+
+Step 3's payload `0x00` is the "initial dummy fence" and step 5's payload `0x01` is the pong
+(`congestion.gotPong()`), which is how the server measures round-trip time. noVNC filters the
+server's flags down to `blockBefore|blockAfter` before echoing, so the client's flags are never
+`request`.
+
+**SetDesktopSize is 24 bytes**, not the 8 the header suggests, and the two ends disagree about
+what the two bytes after the height mean. noVNC writes flags=1, number-of-screens=0, and then one
+screen entry anyway; TigerVNC's `SMsgReader::readSetDesktopSize` reads the byte at offset 6 as the
+*screen count* and the byte at offset 7 as padding — the reverse of the spec — so it reads one
+screen out of the entry noVNC says it does not have. The two mistakes cancel and the stream stays
+in sync. `tools/rfb-decode.py` follows TigerVNC's reading.
 
 **The extended clipboard** (type 6 with a negative length word) and the RFB framing around it are
 documented in [25-nested-desktop.md](25-nested-desktop.md#the-clipboard-what-the-platforms-vnc-server-does-with-cut-text).
@@ -305,7 +340,6 @@ window.__ws.map(u => u.replace(/ticket=[^&]+/, 'ticket=<JWT>'));
 
 | Question | How to settle it |
 |---|---|
-| The layout of the platform's 10-byte opcodes `0x96` and `0xf8` (`0x96` carries the screen size; `0xf8`'s layout is unknown) | capture a frame while moving the mouse, diff against a static session |
 | Is there a `batch` `executionMode`, and what submits it? | find a route that accepts `runconf` — no `codeRun.*` mutation exists besides `mintTicket` |
 | Does the runner ever reuse a container for a reconnect within a session? | open two sockets and compare `runHash` — we always saw distinct ones |
 | What is the `TERMINAL_DATA` framing for the *batch* mode (stdin blob)? | read `research/05` claims against a captured batch run |
@@ -321,3 +355,5 @@ window.__ws.map(u => u.replace(/ticket=[^&]+/, 'ticket=<JWT>'));
 - `research/17-frontend-ide.md` — the browser's side of this protocol
 - `research/18-concurrent-vms.md` — how many of these can run at once
 - `research/19-fleet-ram.md`, `research/20-fleet-deepdive.md` — where the containers land
+- `research/25-nested-desktop.md` — the clipboard, the nested desktop, and the RFB stream end to end
+- `tools/rfb-tap.js`, `tools/rfb-decode.py` — capture the RFB stream out of the page and decode it
