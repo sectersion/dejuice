@@ -572,6 +572,15 @@ def viewer_window():
     return None
 
 
+def window_geometry(wid):
+    """The window's size as 'WxH', from xdotool."""
+    match = re.search(r"(\d+)x(\d+)",
+                      _run("xdotool", "getwindowgeometry", wid))
+    if not match:
+        return "?"
+    return "%sx%s" % (match.group(1), match.group(2))
+
+
 def fit_to_screen(last):
     """Resize the vncviewer window (and the nested display) to the screen.
 
@@ -593,6 +602,11 @@ def fit_to_screen(last):
     if not size or size == last:
         return last
     wid = viewer_window()
+    nested = screen_size(NEST_DISPLAY)
+    print("fitting to %dx%d: the viewer window was %s, the nested screen %s"
+          % (size[0], size[1],
+             window_geometry(wid) if wid else "?",
+             "%sx%s" % nested if nested else "?"))
     if wid:
         _run("xdotool", "windowsize", wid, str(size[0]), str(size[1]))
         _run("xdotool", "windowmove", wid, "0", "0")

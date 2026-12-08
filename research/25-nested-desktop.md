@@ -15,7 +15,14 @@ a clock, a window list, and an Applications menu that actually launches things.
 Observed 2026-12-07 in **our own** sandbox: `play.juicemind.com/sandbox/6d282b4a-…`, project
 language `pythonmatplotlib` (graphics path), project id `6d282b4a-b389-405b-9ac8-470118b8763d`.
 
-The deliverable is `sandbox-scripts/xfce.py` (~500 lines) plus the tarball `xfce-debs.tar.gz` it
+**Status:** the desktop is live on the platform's own canvas. The panel is at the bottom of the
+browser's display, the Applications menu opens on a click, XTerm starts from it, and typed keys run
+a shell — `uname -a` answers `Linux JuiceMind 6.18.60`. The one thing that took the longest to
+get right was not XFCE but the **geometry**: the browser's canvas *is* the container's screen, so
+the nested desktop has to be resized to match it, or the panel ends up below the visible area. See
+"the canvas's size is the screen's size".
+
+The deliverable is `sandbox-scripts/xfce.py` (~600 lines) plus the tarball `xfce-debs.tar.gz` it
 unpacks. Everything below is what it depends on.
 
 ## Why the platform's `:1` cannot be a desktop
@@ -46,9 +53,9 @@ vncviewer -display :1 -geometry 1280x728 localhost:5902             # :2 shown a
 
 Now you own `:2`: your own window manager, your own panel, your own session bus. The platform's
 kiosk fluxbox only has to keep one window alive, and it force-maximizes it, so the nested screen
-lands **pixel-for-pixel** on the canvas — 1280×728 native, `1440px × 819px` in CSS, scale 1.125,
-when the canvas is big enough to hold it (see "driving the canvas" for what happens when it is
-not).
+lands **pixel-for-pixel** on the canvas — as long as the canvas is big enough to hold it. When it
+is not (the IDE's console panel makes the canvas 795×561), the window has to be resized to the
+screen by hand: see "the canvas's size is the screen's size".
 
 The cost is one thing: everything you run has to be *installed*, and the sandbox has no `apt`.
 
@@ -553,24 +560,19 @@ screens, the fifth is the graphics runner's RFB framebuffer.
 ```js
 [...document.querySelectorAll('canvas')].map(c => [c.width, c.height, c.getBoundingClientRect()])
 // [784, 396] x4   <- the four plain-runner terminals
-// [799, 412]      <- the graphics canvas, rect (800, 559, 799, 412)
+// [795, 561]      <- the graphics canvas, rect (804, 112, 795, 561)
 ```
 
-The graphics canvas is **not** a scaled copy of the 1280×728 framebuffer — it is a **1:1 crop** of
-it, anchored at the **bottom-left**. Proof, by comparing the headless native screenshot with the
-browser's own canvas, pixel for pixel:
+The graphics canvas is a **live RFB client of the platform's `:1`** (see "the canvas is an RFB client
+of that X server" below). It is not a screenshot, and it is not a scaled copy: **the server resizes
+`:1` to the canvas's size**, so a canvas pixel is a native pixel — as long as the canvas and the
+screen agree about their size, which is the subject of the next section.
 
-| landmark | native `:2` (1280×728) | browser canvas (799×412) |
-|---|---|---|
-| panel's top row | 701 | 385 |
-| xterm's right border column | 733 | 733 |
-| colour at that border | `(22,46,74)` | `(22,46,74)` |
-
-Same column, and the same pixel **316 rows further up**: `native_y = canvas_y + 316`,
-`native_x = canvas_x`. The rule is `sx = 0`, `sy = framebuffer_h - canvas_h` — anchored
-bottom-left. A canvas as big as the framebuffer (1280×728, which is what the page used at first:
-CSS `1440px × 819px`, scale 1.125) therefore shows *all* of it, and a smaller one shows a window
-into the bottom-left corner.
+> An earlier revision of this document said the canvas was "a 1:1 crop anchored at the bottom-left"
+> (`sy = H - canvas_h`) and that a click at canvas `(x, y)` landed at native `(x, y + 316)`. That was
+> an artefact of comparing **two different runs** — a headless screenshot of a 1280×728 `:2` against
+> the browser's canvas of a differently-sized `:2`. The 316 was the difference between the two
+> panels' heights, not a crop. There is no crop: the canvas is the framebuffer.
 
 So a canvas pixel becomes a click at:
 
@@ -609,6 +611,242 @@ const d = ctx.getImageData(0, 0, c.width, c.height).data;
 ```
 
 That is how the menu item positions below were found, rather than by guessing pixels.
+
+## The canvas's size is the screen's size
+
+**verified** — this is the fact that explains why the platform's canvas was a flat slab of
+`#2b3648` for most of this project, and it is worth stating plainly:
+
+> **The browser's canvas element decides how big the container's screen is.**
+
+noVNC asks the VNC server for a framebuffer of exactly the canvas's size (RFB `SetDesktopSize`).
+TigerVNC's `:1` obliges by resizing its X screen. The IDE's own layout then makes the canvas
+*smaller* — the console panel takes half the window — so the screen shrinks with it:
+
+```
+$ xdpyinfo -display :1 | grep dimensions
+dimensions:    795x561 pixels (210x148 millimeters)
+```
+
+That is fine on its own. The trouble is what was inside that screen.
+
+### The chain, end to end
+
+```
+browser canvas 795x561
+   │  RFB SetDesktopSize(795, 561)
+   ▼
+Xtigervnc :1  ── the platform's X server, 795x561
+   │  fluxbox (kiosk, fullMaximization) manages one window:
+   ▼
+TigerVNC Viewer window on :1 ── the client for the nested server
+   │  RemoteResize (default on) → SetDesktopSize(795, 561)
+   ▼
+Xtigervnc :2  ── the nested X server, and its size
+   │  xfwm4 + xfce4-panel
+   ▼
+XFCE puts the panel at the bottom of the screen it was given
+```
+
+The last step is the one that matters: XFCE puts the panel at the **bottom of the screen**, so
+whether you can see the panel depends on the nested screen's height — which depends on the
+**vncviewer window's** size, not on the canvas's.
+
+### The symptom
+
+Our nested desktop was created at a fixed 1280×728 (`GEOMETRY` in `xfce.py`), and so was the
+vncviewer window. When `:1` shrank to 795×561, the vncviewer window did not follow: it stayed
+1280×728, and TigerVNC's `RemoteResize` therefore kept `:2` at 1280×728 as well. XFCE kept the
+panel at the bottom of that 728-pixel screen, at y=701 — **140 pixels below the canvas**, in a
+region nobody could see.
+
+What the browser showed was the top-left 795×561 of the vncviewer window: the nested desktop's
+empty root window. Measured on the canvas itself, the framebuffer was **three colours**, and
+445 901 of its 445 995 pixels were `#2b3648`:
+
+```
+$ python -c "from PIL import Image; from collections import Counter; \
+    im=Image.open('canvas.png').convert('RGB'); print(im.size, Counter(im.getdata()).most_common())"
+(795, 561) [((43, 54, 72), 445901), ((0, 0, 0), 54), ((255, 255, 255), 40)]
+```
+
+Nothing was broken. The vncviewer was connected, `:2` was alive, the panel was running — the
+*geometry* was wrong.
+
+### Measuring it from inside the container
+
+The fix needed a measurement, so the script grew three probes:
+
+- `screen_size(display)` — `xdpyinfo`'s `dimensions:` line, parsed.
+- `_avg_pixel(display, x, y, w, h)` — an `ffmpeg` `x11grab` of one frame, cropped and scaled to a
+  single pixel, printed as `r g b`. Two of these per display: the **centre** (the root colour, when
+  nothing is drawn there) and the **panel strip** (the bottom 27 rows — the panel's own colour,
+  `#E2DFDF`, when the panel drew).
+- `viewer_window()` — the vncviewer window's id, from `xwininfo -root -tree` on `:1`, which matches
+  on the `"TigerVNC Viewer"` class.
+
+The same probe from a shell, which is how the platform's screen was resized by hand:
+
+```bash
+ffmpeg -hide_banner -loglevel error -f x11grab -video_size 795x561 -i :1 \
+  -frames:v 1 -vf "crop=795:27:0:534,scale=1:1" -f rawvideo -pix_fmt rgb24 - | od -An -tu1
+#  226 224 222     <- the panel's colour, at the bottom of the screen
+```
+
+Before the fix, the diagnosis from inside the container was two different screen sizes and the
+panel sitting in the wrong one:
+
+```
+:1 795x561                     <- the screen the canvas asked for
+:2 1280x728                    <- the nested desktop, still at its own geometry
+  xfce4-panel  1280x27+0+0  +0+701   <- the panel, at the bottom of 728
+vncviewer window  1280x728+0+0       <- bigger than the screen it sits on
+```
+
+The panel strip of `:1` — the bottom 27 rows of the *visible* screen — was the root colour
+`(43, 54, 72)`, while the panel strip of `:2` was the panel's own `(226, 223, 223)`. The panel was
+drawn; it was 140 pixels below the canvas.
+
+### The fix
+
+`sandbox-scripts/xfce.py`, `fit_to_screen(last)`:
+
+```python
+def fit_to_screen(last):
+    platform = os.environ.get("DISPLAY", ":1")
+    size = screen_size(platform)
+    if not size or size == last:
+        return last
+    wid = viewer_window()
+    nested = screen_size(NEST_DISPLAY)
+    print("fitting to %dx%d: the viewer window was %s, the nested screen %s"
+          % (size[0], size[1],
+             window_geometry(wid) if wid else "?",
+             "%sx%s" % nested if nested else "?"))
+    if wid:
+        _run("xdotool", "windowsize", wid, str(size[0]), str(size[1]))
+        _run("xdotool", "windowmove", wid, "0", "0")
+    time.sleep(1)
+    if screen_size(NEST_DISPLAY) != size:
+        _run("xrandr", "--fb", "%dx%d" % size, "-d", NEST_DISPLAY)
+    return size
+```
+
+It polls `:1`'s size and, when it changes, resizes the vncviewer window to match. TigerVNC's
+`RemoteResize` then resizes `:2`, XFCE re-lays out, and the panel lands at the bottom of the
+*visible* screen. The `xrandr --fb` line is the belt-and-braces fallback for the case where the
+viewer does not push the size on.
+
+It is called once after a five-second settle (the window has just mapped; the panel needs a moment
+to paint) and once a second after that, because the IDE can resize the canvas at any time.
+
+After it, the measurements say:
+
+```
+fitting to 795x561: the viewer window was 1280x728, the nested screen 1280x728
+nested desktop fitted to the 795x561 screen
+:1 795x561 centre 43 54 72 | panel strip 226 223 223
+:2 795x561 centre 43 54 72 | panel strip 226 224 223
+vncviewer window: 0x800005 "JuiceMind@JuiceMind - TigerVNC" 795x561+0+0
+```
+
+Both screens are the canvas's size, and **both** panel strips are the panel's colour — the panel
+is on the platform's screen *and* on ours.
+
+### Why the window did not follow the screen
+
+**verified, and not fully explained** — resizing `:1` by hand propagates all the way down, in
+**both** orders:
+
+*resize the screen while the desktop is already up* (`tools/probe-canvas-size.sh`):
+
+```
+=== before the resize ===
+  dimensions:    1280x728 pixels        (:1)
+  dimensions:    1280x728 pixels        (:2)
+  0x800005 "JuiceMind@JuiceMind - TigerVNC"  1280x728+0+0
+  0x400003 "xfce4-panel"  1280x27+0+0  +0+701
+=== resize :1 to 795x561 -- what the browser's canvas does ===
+xrandr: specified screen 795x561 not large enough for output VNC-0 (1280x728+0+0)
+X Error of failed request:  BadValue (integer parameter out of range for operation)
+  Major opcode of failed request:  141 (RANDR)
+=== after the resize ===
+  dimensions:    795x561 pixels        (:1)
+  dimensions:    795x561 pixels        (:2)
+  0x800005 "JuiceMind@JuiceMind - TigerVNC"  795x561+0+0
+  0x400003 "xfce4-panel"  795x27+0+0  +0+534
+```
+
+*resize the screen before the desktop starts* (`tools/probe-canvas-order.sh`, with the pre-fix script):
+the vncviewer window is created at a size the screen cannot hold, and is clamped to it — and the
+nested screen follows, because `RemoteResize` asks for the *window's* size:
+
+```
+  dimensions:    795x561 pixels        (:1)
+  dimensions:    795x561 pixels        (:2)
+  0x800005 "JuiceMind@JuiceMind - TigerVNC"  795x561+0+0
+  0x400003 "xfce4-panel"  795x27+0+0  +0+534
+:1 centre   43  54  72
+:1 strip   226 224 222
+:2 centre   43  54  72
+:2 strip   226 224 223
+```
+
+But in the browser, the canvas's own resize left the vncviewer window at 1280×728 — and the
+nested screen with it. The difference between "the resize the browser sends" and "the resize we
+send by hand" was not chased down; the fix does not depend on it, because it sets the window's
+size explicitly instead of relying on fluxbox to follow the screen.
+
+### `xrandr --fb` works on a TigerVNC display, despite the error
+
+**verified** — `xrandr --fb 795x561 -d :1` prints
+
+```
+xrandr: specified screen 795x561 not large enough for output VNC-0 (1280x728+0+0)
+X Error of failed request:  BadValue (integer parameter out of range for operation)
+  Major opcode of failed request:  141 (RANDR)
+```
+
+and *then* `xdpyinfo -display :1` says `dimensions: 795x561 pixels`. The error is noise: the
+framebuffer size is changed anyway, and the CRTCs are left alone (there is only one, and it covers
+the new size). This is the same resize the browser's RFB client asks for, which makes it a usable
+stand-in for the browser when testing.
+
+### The platform's kiosk, measured
+
+**verified** — `/root/.fluxbox/init`, in the container, with the platform's own settings:
+
+```
+defaultDeco: NONE
+fullMaximization: True
+toolbar.visible: false
+rootCommand: xsetroot -solid "#ff00ff" -cursor_name none && xmodmap -e "pointer = 1 99 3"
+```
+
+and `/root/.fluxbox/apps`:
+
+```
+[Position] {0 0}
+[Maximized] {yes}
+```
+
+`/opt/xstartup` runs `fluxbox -display :1` and then `wait $FLUXBOX_PID` — so fluxbox is the
+window manager of `:1`, and **must not be killed**: the container's lifetime is tied to it.
+
+Two things in that config do not work as written:
+
+- `xsetroot -cursor_name none` fails on TigerVNC's X server, so the root stays `#2b3648` rather
+  than the magenta the command asks for, and the `&&` short-circuits — **`xmodmap` never runs**.
+  So the pointer is an ordinary arrow and the buttons work, which is why clicking the panel works.
+  (They would *not* work if the `xsetroot` had succeeded: `pointer = 1 99 3` maps button 1 to
+  button 99, and a button mapped to 99 is not a button.)
+- `fullMaximization: True` is why the vncviewer window is expected to fill `:1` — and why its
+  failure to follow a screen resize is worth working around rather than shrugging at.
+
+TigerVNC Viewer 1.12.0 is what we launch on `:1`, and its `RemoteResize` (default `1`, "Dynamically
+resize the remote desktop size as the size of the local client window changes") is the link in the
+chain that makes `:2` follow the window.
+
 
 ## What it looks like
 
@@ -673,6 +911,12 @@ $ wmctrl -l
 **verified** — the point of all of the above is that a *human* can use it. Driven from the browser's
 own console with synthetic events on the graphics canvas, the whole thing works end to end.
 
+Two runs are shown below. The first is the **headless probe** — a container of our own, with its own
+canvas-sized screen. The second is the **platform's own page**: the real IDE, the real canvas, the
+real noVNC client, our script running as the project's `main.py`.
+
+### In the headless probe
+
 **1. Click "Applications" on the panel.** The button's label sits on canvas rows 386..410, columns
 6..98, so the click is at canvas `(52, 398)` → client `(852, 957)`.
 
@@ -700,8 +944,55 @@ VNCKEY-42
 bash-5.1$
 ```
 
-So the chain is closed in both directions: **canvas → RFB → Xtigervnc `:2` → xfwm4 → xterm → bash**
-for input, and **bash → xterm → xfwm4 → `:2` → Xtigervnc → websockify → RFB → canvas** for output.
+### In the platform's own page
+
+The same three steps, against the live IDE at `play.juicemind.com`. Here the canvas is 795×561 (the
+console panel takes half the IDE's width), so the panel is at the bottom 27 rows — canvas rows
+534..560 — and the click coordinates are different.
+
+**0. The panel is there.** With the fix in place, the canvas shows the XFCE panel: the Applications
+button, the tasklist, the pager, and the clock. 506 unique colours in the framebuffer, where the
+flat one had three.
+
+![the XFCE panel at the bottom of the platform's canvas](img/canvas-panel.png)
+
+**1. Click "Applications"** — at canvas `(45, 549)` → client `(849, 662)`. The menu opens, with all
+seven entries (1 272 unique colours now):
+
+![the Applications menu, over the platform's canvas](img/canvas-menu.png)
+
+```
+About JuiceMind
+Bulk Rename
+File Manager
+Terminal
+UXTerm
+Window List
+XTerm
+```
+
+**2. Click "XTerm"** — at canvas `(26, 528)`. An `xterm` opens on the nested desktop, decorated by
+`xfwm4`, and the panel's tasklist grows a button for it (1 545 unique colours, and 149 439 white
+pixels of terminal):
+
+![an xterm on the platform's canvas](img/canvas-xterm.png)
+
+**3. Type into it** — `keydown`/`keypress`/`keyup` on the canvas, and the shell answers:
+
+```
+bash-5.1$ echo HELLO_FROM_BROWSER; uname -a; ls /
+HELLO_FROM_BROWSER
+Linux JuiceMind 6.18.60 #1 SMP Fri Nov 6 01:00:46 2026 x86_64 x86_64 x86_64 GNU/Linux
+app dev include lib32 libxexx local proc sbin src unixdir var
+bin etc lib lib64 libx32 opt root share tmp usr
+bash-5.1$
+```
+
+The prompt is `bash-5.1$`, the kernel is the platform's own (`Linux JuiceMind 6.18.60`), and the
+root filesystem is the container's. So the chain is closed in both directions: **canvas → RFB →
+Xtigervnc `:2` → xfwm4 → xterm → bash** for input, and **bash → xterm → xfwm4 → `:2` → Xtigervnc →
+websockify → RFB → canvas** for output.
+
 
 ## The file manager works over the wire too
 
@@ -901,14 +1192,19 @@ empty" is therefore not evidence that the server withheld anything.
 
 ### What is not closed yet
 
-We have not watched the **platform's own** browser client do that exchange — the sessions we
-instrumented had the IDE's display component unmounted, so the browser's RFB client never sent its
-version string and the stream stopped after `RFB 003.008\n` — the first frame arrives, the
-handshake does not continue.
+Earlier sessions instrumented the RFB stream directly, and the IDE's display component was not
+mounted in them: the browser's RFB client never sent its version string and the stream stopped
+after `RFB 003.008\n` — the first frame arrived, the handshake did not continue.
 
-What we have closed is the protocol: the bytes above are the platform's client's bytes, and the
-server answers them exactly as it answers the platform's. The remaining gap is only that the
-platform's JavaScript is not the one driving them.
+That is no longer the state of the world. With the graphics path working (see "the canvas's size is
+the screen's size"), the platform's own client *is* connected to `:1` and *is* speaking RFB to it;
+the canvas is a live view of the display, and the menu opens when it is clicked. What has not been
+done is to **watch the platform's own JavaScript drive the extended-clipboard exchange** — its
+`caps`, its `request`, and the `provide` that follows — with our own selection on the clipboard.
+
+The protocol is closed: the bytes above are the platform's client's bytes, and the server answers
+them exactly as it answers the platform's. What is missing is the observation of the platform's
+client doing it, in the browser, rather than our re-implementation doing it on the side.
 
 ## Reproduce
 
@@ -936,6 +1232,46 @@ node tools/upload.js sandbox-scripts/diag-extclip.py main.py
 `tools/upload.js` writes **twice** on purpose: the file store (what the runner reads) and the
 collab doc (what the IDE and `fileOperations.getFile` read). Uploading only the store is why an
 upload can look like it did nothing while the old code keeps running.
+
+**The collab doc cannot be pushed from outside.** When the IDE's page owns the Yjs document, our
+own client is refused:
+
+```
+409 {"error":{"message":"Version mismatch pushing main.py at version 48",
+              "code":-32009,"data":{"code":"CONFLICT"}}}
+```
+
+The store upload still succeeds — and the store copy is what the runner executes — but the
+**editor's** copy stays stale, and the IDE says so: a "New file changes available" banner with an
+**Accept Changes** button. Click it, and the editor picks up the new file. That button is the
+supported way to update the editor's copy while the page owns the document.
+
+### Driving the canvas from a script
+
+The clicks in this document are dispatched from the browser's own console, which is the shortest
+path from "the desktop is up" to "the desktop is being used". The whole thing is three synthetic
+events and a `toDataURL`:
+
+```js
+const canvas = document.querySelector('div[role="img"][aria-label="Program graphics output"] canvas');
+const r = canvas.getBoundingClientRect();
+const at = (cx, cy) => {
+  const o = {bubbles: true, cancelable: true, clientX: r.left + cx,
+              clientY: r.top + cy, button: 0, view: window};
+  canvas.dispatchEvent(new PointerEvent('pointermove', {...o, buttons: 0, pointerId: 1, pointerType: 'mouse'}));
+  canvas.dispatchEvent(new PointerEvent('pointerdown', {...o, buttons: 1, pointerId: 1, pointerType: 'mouse'}));
+  canvas.dispatchEvent(new MouseEvent('mousedown', {...o, buttons: 1}));
+  canvas.dispatchEvent(new PointerEvent('pointerup', {...o, buttons: 0, pointerId: 1, pointerType: 'mouse'}));
+  canvas.dispatchEvent(new MouseEvent('mouseup', {...o, buttons: 0}));
+};
+at(45, 549);                       // the Applications button
+at(26, 528);                       // XTerm, once the menu is open
+const png = canvas.toDataURL('image/png');   // what the browser is showing
+```
+
+The last line is how the screenshots in this document were taken — the canvas's own pixels, not a
+screenshot of the page.
+
 
 The check is the important part, because four of the bugs above are static mistakes that fail
 silently at runtime — the ELF patch corrupting a binary, the menu file landing in the wrong
@@ -1017,10 +1353,14 @@ platform's bus instead of ours.
   retry, so a WM that starts first keeps its built-in defaults for good.
 - **Each runner connection is a fresh container.** `/opt/xfce`, the display and
   `$XDG_CONFIG_HOME` do not survive between runs; only the project directory does.
-- **The graphics canvas is a 1:1 crop, not a scale.** It renders the framebuffer anchored at the
-  bottom-left (`sy = H - canvas_h`), so a canvas smaller than 1280×728 shows only part of the
-  desktop — and a click at canvas `(x, y)` is a click at native `(x, y + 316)`. Add the canvas's
-  `getBoundingClientRect()` offset to get client coordinates.
+- **The canvas's size is the screen's size.** The browser asks the VNC server for a framebuffer of
+  exactly the canvas's size, and the server resizes `:1` to match — so a canvas smaller than the
+  desktop shrinks the screen, and anything that does not follow (the vncviewer window, and through
+  it the nested display) disappears off the bottom. Size the vncviewer window to the screen, not to
+  a fixed geometry; `fit_to_screen()` does it every second.
+- **A canvas pixel is a native pixel, but only while the sizes agree.** Add the canvas's
+  `getBoundingClientRect()` offset to get client coordinates, and check that the canvas and `:1` are
+  the same size before trusting a click's position.
 - **The tty takes one canonical line of 4096 bytes.** `tools/gshell.js` sends the script as a single
   base64 line; past 4096 bytes the extra input is *dropped*, so the line is truncated, base64
   decodes to half a script, and bash runs it and prints nothing at all. gzip before base64.
@@ -1035,10 +1375,15 @@ platform's bus instead of ours.
   before the runner starts, so a `main.py` that kills fluxbox and starts its own WM would take the
   display down with it when the script exits. The nested server avoids that, but it costs a second
   X server.
-- **Full-screen in the nested desktop.** The `:2` screen is 1280×728 and matches the platform's
-  `:1` exactly, so the nested desktop is 1:1 — but a *bigger* nested screen would still be scaled
-  down by the vncviewer. Running `vncviewer -fullscreen` would need the platform's fluxbox out of
-  the way.
+- **Full-screen in the nested desktop.** The `:2` screen now follows the vncviewer window, which
+  follows the canvas — so the nested desktop is 1:1 with the canvas by construction. But it is the
+  canvas's size, not the platform's: shrink the IDE's console panel and the canvas grows, and the
+  desktop grows with it. A *bigger* nested screen than the canvas would still be scaled down by the
+  vncviewer. Running `vncviewer -fullscreen` would need the platform's fluxbox out of the way.
+- **Why the browser's resize did not re-maximise the vncviewer window.** `xrandr --fb` does, in
+  both orders (see "why the window did not follow the screen"), and the RFB `SetDesktopSize` the
+  browser sends does not. Same X server, same window manager, same window — so the difference is in
+  how TigerVNC applies the size when the request arrives over RFB.
 - ~~**Real applications.**~~ **Done.** The menu holds three hand-written `.desktop` files, the
   image's own `XTerm` and `UXTerm`, and a **File Manager** — thunar, shipped in the tarball with
   the four debs it needs. See "A file manager: thunar".
