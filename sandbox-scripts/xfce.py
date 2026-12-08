@@ -1,6 +1,6 @@
 """XFCE 4.16 running fullscreen inside the JuiceMind graphics container.
 
-The image has no XFCE and no network to fetch it, so we ship it: 29 Ubuntu
+The image has no XFCE and no network to fetch it, so we ship it: 30 Ubuntu
 debs (xfwm4, xfce4-panel, thunar, and the runtime libraries the image is
 missing) as one tarball in the project, extracted to /opt/xfce and run with
 LD_LIBRARY_PATH.  Nothing is installed -- dpkg-deb -x just unpacks.

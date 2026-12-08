@@ -129,7 +129,7 @@ xfce4-panel                         XFCE's panel (Applications menu, tasklist, c
 vncviewer -display :1 … :5902       the nested desktop, as one window on the platform canvas
 ```
 
-XFCE 4.16 is shipped **in the project** as 29 Ubuntu debs in one tarball, unpacked with
+XFCE 4.16 is shipped **in the project** as 30 Ubuntu debs in one tarball, unpacked with
 `dpkg-deb -x` into `/opt/xfce` — there is no package manager and no network in the sandbox. The
 binaries have absolute `/usr/...` paths compiled in and `/usr` is read-only, so those literals are
 patched in place in the ELF (a replacement may not be longer than the original, and every copy has
@@ -169,7 +169,7 @@ canvas `(x, y)` is a click at native `(x, y + 316)`.
 $ python sandbox-scripts/check_xfce.py
 real xfwm4: patched 2 occurrence(s), 424616 bytes
 real xfce4-panel: patched 8 occurrence(s), 375768 bytes
-ok: xfce.py passes 16 static checks
+ok: xfce.py passes 18 static checks
 ```
 
 The recipe, the ELF-patching rules, xfconf's channel format and garcon's three counter-intuitive

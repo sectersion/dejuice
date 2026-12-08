@@ -59,12 +59,12 @@ The cost is one thing: everything you run has to be *installed*, and the sandbox
 
 1. Fetch the Ubuntu **jammy** `.deb` files for XFCE 4.16 and the libraries the image lacks
    (the image is old and thin — no `libxfce4panel`, no `libgarcon`, no `libwnck`, no `libdbusmenu`).
-2. Put all 29 of them in one tarball, `xfce-debs.tar.gz`, and ship it **in the project** (the
+2. Put all 30 of them in one tarball, `xfce-debs.tar.gz`, and ship it **in the project** (the
    project directory is the only thing that survives between runs).
 3. At startup, unpack it and `dpkg-deb -x` each deb into `/opt/xfce`, then run the binaries with
    `LD_LIBRARY_PATH=/opt/xfce/usr/lib/x86_64-linux-gnu:/opt/xfce/lib/x86_64-linux-gnu`.
 
-The 29 debs:
+The 30 debs:
 
 ```
 xfce4-panel  xfwm4  xfconf
@@ -75,7 +75,12 @@ libdbusmenu-glib4  libdbusmenu-gtk3-4  libdbusmenu-jsonloader4
 libwnck-3-0  libwnck-3-common
 libstartup-notification0  libxcb-util1  libxfixes3  libxpresent1  libxres1
 thunar  thunar-data  libthunarx-3-0  libnotify4
+xsel
 ```
+
+`xsel` is the odd one out: it is a program, not a library, and it is the only one that has a job
+outside the desktop — it is how a selection is *published* to the browser (see "the clipboard"
+below).
 
 `tools/fetch-debs.sh` rebuilds that tarball from a clone: it reads the pool paths out of the
 Ubuntu package indexes, downloads only the debs that are missing, and tars the result. Nothing in
@@ -731,13 +736,132 @@ client turned it into an X event on `:1`, `vncviewer` forwarded it to `:2`, `xfw
 garcon's menu, garcon read `thunar.desktop`, and the file manager that appeared is the one from
 the tarball.
 
+## The clipboard: what the platform's VNC server does with cut text
+
+**verified** — `ps -eo pid,args` inside the graphics container shows the platform's whole stack:
+
+```
+28  /usr/bin/perl /usr/bin/tigervncserver -localhost no -SecurityTypes None --I-KNOW-THIS-IS-INSECURE -geometry 1280x728 -xstartup /opt/xstartup -fg :1
+45  /usr/bin/Xtigervnc :1 -localhost=0 -desktop JuiceMind:1 (JuiceMind) -rfbport 5901 -SecurityTypes None -auth /root/.Xauthority -geometry 1280x728 -depth 24
+31  socat -v UNIX-LISTEN:/unixdir/<id>/vnc.sock,fork,reuseaddr TCP:localhost:5901,forever
+23  socat -d -d - UNIX-LISTEN:/unixdir/<id>/audio.sock,fork,reuseaddr
+52  /usr/bin/python3 /usr/bin/websockify -D --web=/usr/share/novnc/ 6080 localhost:5901
+46  /bin/sh /opt/xstartup
+```
+
+An X server on `:1` (RFB on 5901), a socat bridge from a unix socket in `/unixdir` to that port, an
+audio socket, and noVNC's websockify. `<id>` changes every run, because every run is a new
+container.
+
+### The canvas is an RFB client of that X server
+
+Every RFB client of the X server is one TCP connection to 5901, and every peer of that port is a
+process in the container, so **the peer list is the client list**. `/proc/net/tcp` gives the socket
+inodes and `/proc/<pid>/fd` gives the processes that hold them:
+
+```
+the clients that were there before we started:
+  from port 33862  pid 35  socat -v UNIX-LISTEN:/unixdir/nPV1K7/vnc.sock,fork,reuseaddr
+```
+
+One client, and it is the platform's own bridge — so **the browser's canvas is a client of the
+same X server the code runs on**. It is not a second display, and it is not a screenshot: the
+canvas is a live RFB client of `:1`, which is why clicking on it types into `:1`.
+
+### The RFB stream rides the runner's WebSocket
+
+The canvas is fed over the code-runner socket, multiplexed with the program's stdout:
+
+```
+{"type":"VNC_DATA","data":"<base64 of RFB bytes>"}
+{"type":"TERMINAL_MESSAGE","message":"<stdout>"}
+```
+
+The chunking is arbitrary — a marker can straddle two frames — so the bytes have to be concatenated
+before you search them. The first bytes of a connection are the server's version string,
+`RFB 003.008\n`, then the security types, the SecurityResult and the ServerInit (1280×728, desktop
+name `JuiceMind:1 (JuiceMind)`), and then the framebuffer updates.
+
+### The server does send cut text
+
+The X server sends cut text when the CLIPBOARD (or PRIMARY) selection **changes**. Take a selection
+with xsel and watch two raw RFB clients:
+
+```
+=== owning :1's clipboard with 'CLIP-TEST-1' ===
+  raw client 1 got 19 bytes, marker present: True
+  raw client 2 got 19 bytes, marker present: True
+```
+
+19 bytes = 1 (message type 3, ServerCutText) + 3 (padding) + 4 (length: 11) + 11 (the text). The
+same happened for PRIMARY. So the legacy cut-text path works, on the platform's own X server, with
+the platform's own X server's selection.
+
+### Which form the browser gets
+
+The platform's RFB client is noVNC-shaped and implements **both** clipboard paths (from the
+platform's own chunk):
+
+```js
+// legacy: a ServerCutText with a positive length
+let t = this._sock.rQshiftStr(e);
+if (this._viewOnly) return !0;
+this.dispatchEvent(new CustomEvent("clipboard", {detail: {text: t}}))
+
+// extended: a ServerCutText with a negative length
+//   0x01000000 notify -> ask for the data
+//   0x10000000 provide -> inflate it and dispatch
+tL.messages.extendedClipboardRequest(this._sock, [1])
+```
+
+and it announces what it can do:
+
+```js
+tL.messages.extendedClipboardCaps(this._sock,
+  [0x1000000, 0x2000000, 0x4000000, 0x8000000, 0x10000000],
+  {extendedClipboardFormatText: 0})
+```
+
+The last of those, `0x10000000`, is **Provide**. TigerVNC's rule (upstream
+`common/rfb/SConnection.cxx`) is that the server sends the text unsolicited **only to a client that
+has Provide**; for anyone else it sends a notify — a ServerCutText whose length field is −4 —
+carrying no data, and waits for the client to ask. `sendClipboardData()` falls back to the legacy
+ServerCutText only for a client without Provide.
+
+So the two observers in the probe differ by design, and both behaviours are accounted for:
+
+| client | capabilities | what the server sends |
+|---|---|---|
+| our raw client | none — plain RFB 3.8 | the **legacy** ServerCutText, with the text in it |
+| the platform's browser client | Notify, Request, Peek, **Provide** | an **extended** notify, then a deflated provide when it asks |
+
+That also explains the odd result that TigerVNC's own `vncviewer` showed nothing: the vncviewer
+speaks the extended clipboard, and in TigerVNC it is **`vncconfig`**, not the vncviewer, that puts
+the text on your local X clipboard — and `vncconfig` was not running. "The viewer's clipboard is
+empty" is therefore not evidence that the server withheld anything.
+
+### What is not closed yet
+
+We have not watched the server→browser message itself. The sessions we instrumented had the IDE's
+display component unmounted, so the browser's RFB client never sent its version string and the
+stream stopped after `RFB 003.008\n` — the first frame arrives, the handshake does not continue.
+
+Two things to remember when it is:
+
+- **A selection is announced on change, not on request.** A clipboard published before the
+  browser's client is connected is never announced; the owner has to re-take the selection.
+  `xfce.py` re-publishes when `xsel` exits (it exits when it loses the selection), but it does not
+  re-announce on a timer.
+- **The extended provide is zlib-deflated**, so searching the raw stream for the marker fails;
+  inflate it first.
+
 ## Reproduce
 
 ```bash
 export JUICEMIND_TOKEN=<firebase id token>        # see research/14-auth-flow.md
 export JUICEMIND_IDE_ID=<your project uuid>
 
-# 1. build the tarball of debs (29 of them, from the Ubuntu package index)
+# 1. build the tarball of debs (30 of them, from the Ubuntu package index)
 bash tools/fetch-debs.sh                          # -> .work/xfce-debs.tar.gz
 # 2. put it in the project
 node tools/upload.js .work/xfce-debs.tar.gz xfce-debs.tar.gz
@@ -763,7 +887,7 @@ flat:
 $ python sandbox-scripts/check_xfce.py
 real xfwm4: patched 2 occurrence(s), 424616 bytes
 real xfce4-panel: patched 8 occurrence(s), 375768 bytes
-ok: xfce.py passes 16 static checks
+ok: xfce.py passes 18 static checks
 ```
 
 To check the runtime behaviour without a browser, run the probe: it starts the desktop and tests
