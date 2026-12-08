@@ -1,0 +1,129 @@
+// Tap the platform's RFB stream.  Install it as the page's initScript:
+//
+//   navigate_page(type:"reload", initScript: <the contents of this file>)
+//
+// The platform's page talks RFB over a websocket whose frames are JSON
+// ({"type":"VNC_DATA","data":"<base64 RFB bytes>"}), so the tap decodes the
+// base64 and keeps the raw bytes of both directions.
+//
+// window.__rfb.out  -- the client's bytes, as {t: ms, b: [..]} chunks
+// window.__rfb.in   -- the server's bytes, same shape
+// window.__rfb.ext  -- the extended-clipboard messages found in the server's
+//                      stream, decoded (the framebuffer updates are noise, so
+//                      only these are kept)
+// window.__rfb.dump() -> {"out": "<base64>", "in": "<base64>", "ext": [...]}
+//
+// ponytail: the server's stream is kept whole (a few MB for a static desktop);
+// swap it for a ring buffer if a session ever runs long enough to matter.
+
+(() => {
+  const tap = (window.__rfb = {out: [], in: [], ext: [], scanFrom: 0});
+
+  const unb64 = (s) => {
+    const raw = atob(s);
+    const u = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i);
+    return u;
+  };
+
+  const toB64 = (bytes) => {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      s += String.fromCharCode.apply(null, bytes.slice(i, i + 0x8000));
+    }
+    return btoa(s);
+  };
+
+  const concat = (parts) => {
+    let n = 0;
+    for (const p of parts) n += p.length;
+    const u = new Uint8Array(n);
+    let o = 0;
+    for (const p of parts) {
+      u.set(p, o);
+      o += p.length;
+    }
+    return u;
+  };
+
+  // The extended clipboard: a ServerCutText (type 3) whose length word is
+  // negative.  The length is big-endian, so the first byte is 0xff and the
+  // payload is |len| bytes: the flags word (4) and, for a provide, the
+  // deflated clipboard.
+  const EXT = [0x03, 0x00, 0x00, 0x00, 0xff];
+
+  const ACTIONS = {
+    0x01: 'caps', 0x02: 'request', 0x04: 'peek',
+    0x08: 'notify', 0x10: 'provide',
+  };
+
+  const scan = () => {
+    const buf = concat(tap.in);
+    let i = tap.scanFrom;
+    while (i + 8 <= buf.length) {
+      let hit = -1;
+      for (let j = i; j + 5 <= buf.length; j++) {
+        let ok = true;
+        for (let k = 0; k < 5; k++) if (buf[j + k] !== EXT[k]) { ok = false; break; }
+        if (ok) { hit = j; break; }
+      }
+      if (hit < 0) { tap.scanFrom = Math.max(i, buf.length - 4); return; }
+      const len = ((buf[hit + 4] << 24) | (buf[hit + 5] << 16) |
+                   (buf[hit + 6] << 8) | buf[hit + 7]) | 0;
+      const size = -len;
+      if (size < 4) { i = hit + 1; continue; }
+      if (hit + 8 + size > buf.length) return;   // wait for the rest
+      const body = buf.slice(hit + 8, hit + 8 + size);
+      const flags = ((body[0] << 24) | (body[1] << 16) | (body[2] << 8) | body[3]) >>> 0;
+      const action = (flags >>> 24) & 0xff;
+      tap.ext.push({
+        t: Date.now(),
+        off: hit,
+        action: action,
+        name: ACTIONS[action] || 'unknown',
+        formats: flags & 0xffff,
+        size: size,
+        payload: toB64(body),
+      });
+      i = hit + 8 + size;
+    }
+    tap.scanFrom = i;
+  };
+
+  const feed = (dir, bytes) => {
+    tap[dir].push({t: Date.now(), b: Array.from(bytes)});
+    if (dir === 'in') scan();
+  };
+
+  const WebSocket = window.WebSocket;
+  window.WebSocket = function (url, protocols) {
+    const ws = new WebSocket(url, protocols);
+    const send = ws.send.bind(ws);
+    ws.send = (data) => {
+      if (typeof data === 'string') {
+        try {
+          const j = JSON.parse(data);
+          if (j.type === 'VNC_DATA' && j.data) feed('out', unb64(j.data));
+        } catch (e) { /* not ours */ }
+      }
+      return send(data);
+    };
+    ws.addEventListener('message', (e) => {
+      if (typeof e.data === 'string') {
+        try {
+          const j = JSON.parse(e.data);
+          if (j.type === 'VNC_DATA' && j.data) feed('in', unb64(j.data));
+        } catch (err) { /* not ours */ }
+      }
+    });
+    return ws;
+  };
+  window.WebSocket.prototype = WebSocket.prototype;
+  Object.assign(window.WebSocket, WebSocket);
+
+  tap.dump = () => ({
+    out: toB64(concat(tap.out.map((c) => Uint8Array.from(c.b)))),
+    in: toB64(concat(tap.in.map((c) => Uint8Array.from(c.b)))),
+    ext: tap.ext,
+  });
+})();
