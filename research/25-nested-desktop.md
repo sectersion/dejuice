@@ -59,12 +59,12 @@ The cost is one thing: everything you run has to be *installed*, and the sandbox
 
 1. Fetch the Ubuntu **jammy** `.deb` files for XFCE 4.16 and the libraries the image lacks
    (the image is old and thin — no `libxfce4panel`, no `libgarcon`, no `libwnck`, no `libdbusmenu`).
-2. Put all 25 of them in one tarball, `xfce-debs.tar.gz`, and ship it **in the project** (the
+2. Put all 29 of them in one tarball, `xfce-debs.tar.gz`, and ship it **in the project** (the
    project directory is the only thing that survives between runs).
 3. At startup, unpack it and `dpkg-deb -x` each deb into `/opt/xfce`, then run the binaries with
    `LD_LIBRARY_PATH=/opt/xfce/usr/lib/x86_64-linux-gnu:/opt/xfce/lib/x86_64-linux-gnu`.
 
-The 25 debs:
+The 29 debs:
 
 ```
 xfce4-panel  xfwm4  xfconf
@@ -74,7 +74,13 @@ libexo-2-0  libexo-common  exo-utils
 libdbusmenu-glib4  libdbusmenu-gtk3-4  libdbusmenu-jsonloader4
 libwnck-3-0  libwnck-3-common
 libstartup-notification0  libxcb-util1  libxfixes3  libxpresent1  libxres1
+thunar  thunar-data  libthunarx-3-0  libnotify4
 ```
+
+`tools/fetch-debs.sh` rebuilds that tarball from a clone: it reads the pool paths out of the
+Ubuntu package indexes, downloads only the debs that are missing, and tars the result. Nothing in
+the tarball is hand-picked from a browser download — the paths come from the index, so a rebuild
+is reproducible.
 
 **No maintainer scripts run.** `dpkg-deb -x` ignores them, so nothing registers on the system, no
 `ldconfig` cache is written and no desktop database is built. Everything the panel needs has to be
@@ -467,6 +473,73 @@ The two bugs this cost, in order:
 
 The first is loud — garcon raises a dialog with the exact filename it wanted. The second is silent.
 
+## A file manager: thunar
+
+**verified** — the open question at the end of this document was "real applications": the menu held
+three hand-written `.desktop` files and a terminal. Now it holds a file manager.
+
+Thunar is the natural choice, because **the image already has GTK3**. The runtime libraries it
+needs — `libgtk-3.so.0.2404.29`, atk, gdk-pixbuf, gudev, cairo, pango, gsettings, and a compiled
+mime database (`/usr/share/mime/magic`, `globs2`, `packages/freedesktop.org.xml`) — are all present
+in the image. So thunar needs only four new debs:
+
+```
+thunar  thunar-data  libthunarx-3-0  libnotify4
+```
+
+`libnotify4` is the odd one out: everything else thunar links against is already in the image, and
+`libnotify.so.4` is the single library that was missing. Shipping `libice6`, `libsm6`,
+`shared-mime-info` or `desktop-file-utils` as well would have been the easy way; checking the
+`NEEDED` entries of every binary against what the image actually has is the way that does not add
+four megabytes of dead weight.
+
+**No ELF patching is needed for thunar.** The other binaries needed it because they had absolute
+`/usr/...` data paths compiled in. Thunar has none: the whole UI is in a **GResource** compiled
+into the binary, and `libthunarx`'s plugin-directory literals can be left alone because no plugins
+are shipped with it.
+
+Two files out of the debs name paths that cannot work, so they are **replaced**:
+
+| File | What it says | Why it cannot be used |
+|---|---|---|
+| `thunar.desktop` | `Exec=thunar %F` | works only because the panel's `PATH` happens to contain `/opt/xfce/usr/bin` — one less thing to get wrong with an absolute path |
+| `org.xfce.Thunar.FileManager1.service` | `Exec=/usr/bin/Thunar` | `/usr` is read-only and has no `Thunar` in it, so the D-Bus activation would fail |
+
+Both are rewritten to name the copy under `/opt/xfce`:
+
+```
+Exec=/opt/xfce/usr/bin/thunar
+Exec=/opt/xfce/usr/bin/thunar --gapplication-service
+```
+
+The `.desktop` also has to be *findable by garcon*, which means its `Categories` must intersect the
+menu spec's categories — and intersect them **exactly once**, because garcon lists an item once per
+matching category. `System;Utility;GTK;FileTools;FileManager;` against a spec that includes
+`System` matches once and appears once. `check_xfce.py` asserts that, because the failure mode is
+either an empty menu or a duplicated entry.
+
+**verified in the container** — every library thunar links against resolves (`ldd` reports no
+`not found`), the window comes up on `:2` showing the project directory, and the panel's tasklist
+grows a button for it:
+
+```
+$ wmctrl -l
+0x00400003 -1 JuiceMind xfce4-panel
+0x0060000c  0 JuiceMind xterm
+0x00800007  0 JuiceMind project        <- thunar, titled after the directory it opened
+```
+
+The only thing in thunar's log is a thumbnailer warning, which is expected and harmless:
+
+```
+ThunarThumbnailer: Failed to retrieve supported types: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown:
+  The name org.freedesktop.thumbnails.Thumbnailer1 was not provided by any .service files
+```
+
+There is no thumbnailer service in the image, and there is nothing to thumbnail.
+
+![thunar and an xterm on the nested desktop](img/nested-thunar.png)
+
 ## Driving the canvas from the browser
 
 **verified** — the sandbox page holds **five** canvases: four are the plain runner's terminal
@@ -538,6 +611,8 @@ That is how the menu item positions below were found, rather than by guessing pi
 
 ```
 About JuiceMind      <- ours (xmessage)
+Bulk Rename          <- thunar-data's own .desktop
+File Manager         <- ours (thunar)
 Terminal             <- ours (xterm)
 UXTerm               <- the image's own /usr/share/applications
 Window List          <- ours (xterm -hold -e sh -c "wmctrl -l")
@@ -545,7 +620,10 @@ XTerm                <- the image's own /usr/share/applications
 ```
 
 The two entries we did not write are proof that `<DefaultAppDirs/>` is doing its job: they come
-from the image's own `$XDG_DATA_DIRS/applications`.
+from the image's own `$XDG_DATA_DIRS/applications`. **Bulk Rename** is the third: the `thunar` deb
+ships `thunar-bulk-rename.desktop`, and the tarball unpacks it into
+`$XDG_DATA_DIRS/applications`. It is in the menu because its `Exec` is `thunar --bulk-rename %F` —
+garcon looks up the *first word* on the panel's `PATH`, and that is our copy of `thunar`.
 
 Launching **Terminal** puts an `xterm` on the nested desktop, decorated by `xfwm4` (shade, minimise,
 maximise, close), and the panel's tasklist grows a window button:
@@ -620,19 +698,54 @@ bash-5.1$
 So the chain is closed in both directions: **canvas → RFB → Xtigervnc `:2` → xfwm4 → xterm → bash**
 for input, and **bash → xterm → xfwm4 → `:2` → Xtigervnc → websockify → RFB → canvas** for output.
 
+## The file manager works over the wire too
+
+**verified** — the same three clicks, with thunar in the picture.
+
+**1. Click "Applications"** on the panel, at canvas `(52, 398)` → client `(852, 957)`. The menu
+opens with seven entries, and two of them are not ours:
+
+![the Applications menu, with File Manager in it](img/nested-menu-thunar.png)
+
+```
+About JuiceMind
+Bulk Rename
+File Manager
+Terminal
+UXTerm
+Window List
+XTerm
+```
+
+**2. Click "File Manager".** Its label is on canvas row 268, so the click is at canvas `(48, 268)`
+→ client `(848, 827)`.
+
+**3. A file manager opens on the nested desktop**, with the Daloa decorations, showing the project
+directory — `main.py`, `nested.py`, `xfce.py`, `xfce-debs.tar.gz` — and the panel's tasklist grows a
+button for it:
+
+![thunar, opened from the menu, over VNC](img/nested-filemanager.png)
+
+Nothing was faked and nothing was typed: the click went to the platform's own canvas, the RFB
+client turned it into an X event on `:1`, `vncviewer` forwarded it to `:2`, `xfwm4` gave it to
+garcon's menu, garcon read `thunar.desktop`, and the file manager that appeared is the one from
+the tarball.
+
 ## Reproduce
 
 ```bash
 export JUICEMIND_TOKEN=<firebase id token>        # see research/14-auth-flow.md
 export JUICEMIND_IDE_ID=<your project uuid>
 
-# 1. the tarball of debs has to be in the project
-#    (uploaded with POST https://ide.juicemind.com/upload/file?ideId=…&path=/&filename=…)
-# 2. the script, as the project's main.py
+# 1. build the tarball of debs (29 of them, from the Ubuntu package index)
+bash tools/fetch-debs.sh                          # -> .work/xfce-debs.tar.gz
+# 2. put it in the project
+node tools/upload.js .work/xfce-debs.tar.gz xfce-debs.tar.gz
+# 3. the script, as the project's main.py
 node tools/upload.js sandbox-scripts/xfce.py main.py
-# 3. the static check, which needs no container
+# 4. the static check, which needs no container
 python sandbox-scripts/check_xfce.py
-# 4. Run in the browser, then drive the canvas:
+# 5. Run in the browser, then drive the canvas:
 #    click the Applications button, click Terminal, type into the xterm
 #    (the click coordinates are in "the menu works over the wire" above)
 ```
@@ -650,7 +763,7 @@ flat:
 $ python sandbox-scripts/check_xfce.py
 real xfwm4: patched 2 occurrence(s), 424616 bytes
 real xfce4-panel: patched 8 occurrence(s), 375768 bytes
-ok: xfce.py passes 13 static checks
+ok: xfce.py passes 16 static checks
 ```
 
 To check the runtime behaviour without a browser, run the probe: it starts the desktop and tests
@@ -660,12 +773,15 @@ it **in the same script** (the container is per connection — see above):
 node tools/gshell.js --file tools/probe-nested-desktop.sh
 ```
 
+The probe takes longer than a one-liner (it waits for the root pixel, then launches a terminal and
+the file manager), so the default 90-second ceiling is not enough — `--timeout 280000` raises it.
+
 which prints the root pixel, the bus name, the WM's own settings, the window list before and
 after a terminal is launched, and ends with a base64 PNG of the nested display:
 
 ```
 root pixel:  43 54 72  (43 54 72 = #2b3648, not black)
-wm pid=192
+wm pid=210
 cfg=/tmp/xfce-config
 === who owns the xfconf bus name? ===
 "org.xfce.Xfconf"
@@ -677,6 +793,10 @@ false
 === launch a terminal from the desktop ===
 0x00400003 -1 JuiceMind xfce4-panel
 0x0060000c  0 JuiceMind xterm
+=== launch the file manager from the desktop ===
+0x00400003 -1 JuiceMind xfce4-panel
+0x0060000c  0 JuiceMind xterm
+0x00800007  0 JuiceMind project
 ```
 
 The probe borrows the window manager's environment (`/proc/<pid>/environ`) to get the
@@ -718,6 +838,13 @@ platform's bus instead of ours.
   bottom-left (`sy = H - canvas_h`), so a canvas smaller than 1280×728 shows only part of the
   desktop — and a click at canvas `(x, y)` is a click at native `(x, y + 316)`. Add the canvas's
   `getBoundingClientRect()` offset to get client coordinates.
+- **The tty takes one canonical line of 4096 bytes.** `tools/gshell.js` sends the script as a single
+  base64 line; past 4096 bytes the extra input is *dropped*, so the line is truncated, base64
+  decodes to half a script, and bash runs it and prints nothing at all. gzip before base64.
+- **`fileOperations.addFile` on an existing name empties the file.** `/upload/file` creates the
+  collab doc *asynchronously*, so a doc that is "missing" right after an upload usually means "not
+  created yet" — calling `addFile` then resets the file to 0 bytes. The tarball arrived as 0 bytes
+  this way. Poll for the doc; never `addFile` a file you just uploaded.
 
 ## Open questions
 
@@ -729,9 +856,9 @@ platform's bus instead of ours.
   `:1` exactly, so the nested desktop is 1:1 — but a *bigger* nested screen would still be scaled
   down by the vncviewer. Running `vncviewer -fullscreen` would need the platform's fluxbox out of
   the way.
-- **Real applications.** The menu currently holds three hand-written `.desktop` files. The image
-  ships `XTerm` and `UXTerm`; the desktop would be more useful with a file manager, and there is
-  no `thunar` in the image — it would have to be shipped in the tarball.
+- ~~**Real applications.**~~ **Done.** The menu holds three hand-written `.desktop` files, the
+  image's own `XTerm` and `UXTerm`, and a **File Manager** — thunar, shipped in the tarball with
+  the four debs it needs. See "A file manager: thunar".
 - **Session persistence.** `xfconfd` writes the channel XML back to `$XDG_CONFIG_HOME`; since
   `/tmp` is a tmpfs that is wiped per run, the panel layout is rewritten on every start. Moving the
   store into the project directory would make it persist.

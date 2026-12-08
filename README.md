@@ -14,6 +14,7 @@ research/   26 technical documents, one per subsystem, each marked verified / in
 lib/        small JS client for the API surface (mint, run, files, pool, shard)
 tools/      gshell.js — run shell scripts inside a real JuiceMind container
             upload.js — put a file in the project (store *and* collab doc)
+            fetch-debs.sh — build the tarball of Ubuntu debs the desktop needs
             probe-nested-desktop.sh — start the XFCE desktop and check it, headlessly
 sandbox-scripts/  code we actually run inside the sandbox (desktop.py, xterm.py, xfce.py)
 ```
@@ -128,12 +129,16 @@ xfce4-panel                         XFCE's panel (Applications menu, tasklist, c
 vncviewer -display :1 … :5902       the nested desktop, as one window on the platform canvas
 ```
 
-XFCE 4.16 is shipped **in the project** as 25 Ubuntu debs in one tarball, unpacked with
+XFCE 4.16 is shipped **in the project** as 29 Ubuntu debs in one tarball, unpacked with
 `dpkg-deb -x` into `/opt/xfce` — there is no package manager and no network in the sandbox. The
 binaries have absolute `/usr/...` paths compiled in and `/usr` is read-only, so those literals are
 patched in place in the ELF (a replacement may not be longer than the original, and every copy has
 to be patched). The panel layout is written straight into xfconf's per-channel XML, and the
 Applications menu is a garcon `.menu` spec plus `.desktop` files.
+
+The tarball carries **thunar** as well — the image already has GTK3, so the file manager needs
+only four more debs and no ELF patching — and the desktop can open a file manager, run a terminal
+and list its own windows:
 
 Two findings from this are worth their own lines, because both fail *silently*:
 
@@ -149,6 +154,10 @@ The result is a desktop that behaves like one — the menu launches an `xterm` o
 
 ![a terminal, opened from the Applications menu and typed into, over VNC](research/img/nested-typed.png)
 
+and the same three clicks open the file manager, with the project directory in it:
+
+![thunar, opened from the Applications menu, over VNC](research/img/nested-filemanager.png)
+
 That screenshot is the browser's own canvas: the Applications button was clicked, the garcon menu
 opened, **Terminal** was clicked, and `echo VNCKEY-42` was typed — all through synthetic events on
 the VNC canvas. Two things make that possible and both are counter-intuitive: the RFB client
@@ -160,7 +169,7 @@ canvas `(x, y)` is a click at native `(x, y + 316)`.
 $ python sandbox-scripts/check_xfce.py
 real xfwm4: patched 2 occurrence(s), 424616 bytes
 real xfce4-panel: patched 8 occurrence(s), 375768 bytes
-ok: xfce.py passes 13 static checks
+ok: xfce.py passes 16 static checks
 ```
 
 The recipe, the ELF-patching rules, xfconf's channel format and garcon's three counter-intuitive
@@ -175,23 +184,28 @@ export JUICEMIND_IDE_ID=<your project uuid>
 
 node tools/gshell.js "echo hello" "DISPLAY=$DISPLAY"   # run a shell in a real container
 node tools/gshell.js --file probe.sh                   # run a script
+node tools/gshell.js --timeout 280000 --file probe.sh  # ... with a longer ceiling
 node tools/gshell.js --multi 3 --file probe.sh         # three independent containers
 node lib/cli.js run --ideId $JUICEMIND_IDE_ID --lang python
 node tools/upload.js sandbox-scripts/xfce.py main.py   # put a file in the project
+bash tools/fetch-debs.sh                               # build the tarball of debs
 ```
 
 `tools/gshell.js` opens a graphics socket, writes a base64 blob to `/tmp/probe.sh` and runs it; the
 output is delimited by `<<<GSHELL_BEGIN>>>` / `<<<GSHELL_END>>>`. Each connection gets **its own
 container** (verified: distinct `/unixdir/<id>`, distinct pid 1), so nothing persists between runs.
+The blob is gzipped before it is base64-encoded, because the tty takes one canonical line of 4096
+bytes and silently drops the rest — a longer script arrives truncated and prints nothing.
 
 `tools/upload.js` writes the file store *and* the collab doc — the store is what the runner
 executes, the doc is what the IDE reads, and uploading only one of them is why an upload can look
-like it did nothing.
+like it did nothing. It never calls `fileOperations.addFile` on a file it just uploaded: that
+resets the file to zero bytes, and `/upload/file` creates the doc asynchronously anyway.
 
 `tools/probe-nested-desktop.sh` is a ready-made probe for the XFCE desktop: run it with
 `node tools/gshell.js --file tools/probe-nested-desktop.sh` and it starts the desktop, checks the
-root pixel, the bus name, the WM's settings and the window list, and returns a PNG of the nested
-display as base64.
+root pixel, the bus name, the WM's settings and the window list, launches a terminal and the file
+manager, and returns a PNG of the nested display as base64.
 
 The token is a Firebase ID token for project `juicemind-a9d9e` and lasts an hour; the refresh
 procedure is in [24-graphics-desktop.md](research/24-graphics-desktop.md#refreshing-the-api-token).
