@@ -1,6 +1,6 @@
 """XFCE 4.16 running fullscreen inside the JuiceMind graphics container.
 
-The image has no XFCE and no network to fetch it, so we ship it: 27 Ubuntu
+The image has no XFCE and no network to fetch it, so we ship it: 25 Ubuntu
 debs (xfwm4, xfce4-panel, and the runtime libraries the image is missing)
 as one tarball in the project, extracted to /opt/xfce and run with
 LD_LIBRARY_PATH.  Nothing is installed -- dpkg-deb -x just unpacks.
@@ -297,6 +297,10 @@ def write_menu():
     $XDG_CONFIG_DIRS.  So the file goes in CONFIG_HOME/menus/ and, as a
     fallback, in the vendor config dir.  The .desktop files go in
     $XDG_DATA_DIRS/applications, which <DefaultAppDirs/> makes garcon scan.
+
+    ponytail: the second write overwrites the stock XFCE menu that
+    libgarcon-common ships, so the desktop has two categories and three
+    entries -- add the real categories back when it needs more.
     """
     for base in (CONFIG_HOME, PREFIX + "/etc/xdg"):
         write_text(base + "/menus/" + MENU_NAME, MENU_XML)

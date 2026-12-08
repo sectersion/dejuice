@@ -10,10 +10,10 @@ fleet — and a **working Linux desktop** running inside the graphics container,
 connection in the browser.
 
 ```
-research/   25 technical documents, one per subsystem, each marked verified / inferred
+research/   26 technical documents, one per subsystem, each marked verified / inferred
 lib/        small JS client for the API surface (mint, run, files, pool, shard)
 tools/      gshell.js — run shell scripts inside a real JuiceMind container
-sandbox-scripts/  code we actually run inside the sandbox (desktop.py, xterm.py)
+sandbox-scripts/  code we actually run inside the sandbox (desktop.py, xterm.py, xfce.py)
 ```
 
 ## Scope and rules
@@ -63,6 +63,7 @@ the editor buffer. [13-full-system-map.md](research/13-full-system-map.md) is th
 | [06-mintticket.md](research/06-mintticket.md) | The one-call credential step: Firebase idToken → runner JWT |
 | [10-baseline.md](research/10-baseline.md) | Fact sheet for a *non-graphics* container: what it can and cannot do |
 | [24-graphics-desktop.md](research/24-graphics-desktop.md) | **A real desktop over VNC**: the kiosk fluxbox, the Tk menu-activation rule, five silent bugs |
+| [25-nested-desktop.md](research/25-nested-desktop.md) | **A real XFCE desktop**: a nested X server, shipping XFCE without a package manager, patching the read-only `/usr`, garcon's menu rules |
 
 ### Inside the container
 
@@ -111,6 +112,39 @@ X server:
 $ python sandbox-scripts/check_desktop.py
 ok: desktop.py passes 3 static checks
 ```
+
+### A real XFCE, not a drawn one
+
+The menubar above is hand-drawn, because the platform's own display belongs to the platform: its
+fluxbox config is a read-only bind and its window manager is a kiosk that owns the VNC stream.
+`sandbox-scripts/xfce.py` takes the other road — a **nested X server**:
+
+```
+Xtigervnc :2 -geometry 1280x728     our own X server, RFB on 5902
+xfwm4 --display :2                  XFCE's window manager
+xfce4-panel                         XFCE's panel (Applications menu, tasklist, clock)
+vncviewer -display :1 … :5902       the nested desktop, as one window on the platform canvas
+```
+
+XFCE 4.16 is shipped **in the project** as 25 Ubuntu debs in one tarball, unpacked with
+`dpkg-deb -x` into `/opt/xfce` — there is no package manager and no network in the sandbox. The
+binaries have absolute `/usr/...` paths compiled in and `/usr` is read-only, so those literals are
+patched in place in the ELF (a replacement may not be longer than the original, and every copy has
+to be patched). The panel layout is written straight into xfconf's per-channel XML, and the
+Applications menu is a garcon `.menu` spec plus `.desktop` files.
+
+The result is a desktop that behaves like one — the menu launches an `xterm` on the nested server,
+`xfwm4` decorates it, the tasklist grows a window button:
+
+```console
+$ python sandbox-scripts/check_xfce.py
+real xfwm4: patched 1 occurrence(s), 424616 bytes
+real xfce4-panel: patched 8 occurrence(s), 375768 bytes
+ok: xfce.py passes 10 static checks
+```
+
+The recipe, the ELF-patching rules and garcon's three counter-intuitive menu rules are in
+[25-nested-desktop.md](research/25-nested-desktop.md).
 
 ## Running the tooling
 

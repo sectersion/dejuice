@@ -160,3 +160,5 @@ node tools/gshell.js \
 - [08-graphics.md](08-graphics.md) — the WS channel that carries the RFB stream
 - [10-baseline.md](10-baseline.md) — the plain container for contrast
 - [12-fileio.md](12-fileio.md) — getting a script into the project the container runs
+- [25-nested-desktop.md](25-nested-desktop.md) — running your *own* X server (`:2`) inside that
+  stack, with a real XFCE on it

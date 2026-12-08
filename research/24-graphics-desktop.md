@@ -412,4 +412,6 @@ Read the IndexedDB value with `getAll()` (not `getAllKeys()`) and remember the v
 - [04-container.md](04-container.md) — the sandbox shape, mounts and limits
 - [12-fileio.md](12-fileio.md) — the file APIs used to push a script into the project
 - [17-frontend-ide.md](17-frontend-ide.md) — the IDE frontend, language picker and run flow
+- [25-nested-desktop.md](25-nested-desktop.md) — the other road to a desktop: a nested X server and
+  a real XFCE, instead of a drawn menubar
 - `sandbox-scripts/desktop.py` — the deliverable
