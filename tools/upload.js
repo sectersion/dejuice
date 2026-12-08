@@ -11,7 +11,7 @@
 // Usage:
 //   JUICEMIND_TOKEN=... JUICEMIND_IDE_ID=... node tools/upload.js <local> [name]
 const { readFileSync } = require('fs');
-const { writeFile, getCollabDoc, createFile } = require('../lib/files');
+const { writeFile, getCollabDoc } = require('../lib/files');
 
 (async () => {
   const token = process.env.JUICEMIND_TOKEN;
@@ -31,10 +31,24 @@ const { writeFile, getCollabDoc, createFile } = require('../lib/files');
   console.log('upload/file:', r.status, (await r.text()).slice(0, 200));
   console.log('sent bytes:', body.length);
 
-  // A file that was never opened in the IDE has no collab doc yet.
-  if (!(await getCollabDoc(ideId, name))) {
-    await createFile(ideId, name).catch(() => {});
-    console.log('created collab doc:', name);
+  // The collab doc is what the IDE's editor shows.  /upload/file creates it
+  // asynchronously, with the uploaded bytes, so give it a moment.
+  //
+  // Only for text.  A binary blob (the deb tarball) has no readable doc,
+  // and calling addFile on it would empty the store copy -- which is the
+  // copy the runner actually reads.
+  if (body.includes(0)) {
+    console.log('binary file: the store copy is what runs, no doc to update');
+    return;
+  }
+  let doc = null;
+  for (let i = 0; i < 20 && !doc; i++) {
+    doc = await getCollabDoc(ideId, name);
+    if (!doc) await new Promise((r) => setTimeout(r, 500));
+  }
+  if (!doc) {
+    console.log('no collab doc for', name, '-- the store copy is what runs');
+    return;
   }
   await writeFile(ideId, name, body.toString('utf8'));
   console.log('collab doc updated:', name);

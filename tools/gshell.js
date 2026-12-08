@@ -18,6 +18,7 @@
 const WebSocket = require('ws');
 const fs = require('fs');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 const GRAPHICS = 'wss://code-runner-graphics.juicemind.com/';
 const ANSI = /\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07/g;
@@ -48,8 +49,11 @@ function run({ ticket, ideId, commands, timeoutMs }) {
   const ws = new WebSocket(`${GRAPHICS}?${q}`, { maxPayload: 1 << 24 });
 
   const script = `echo '${BEGIN}'\n${commands.join('\n')}\necho '${END}'\necho ${SENTINEL}\n`;
-  const b64 = Buffer.from(script, 'utf8').toString('base64');
-  const cmd = `echo ${b64} | base64 -d > /tmp/probe.sh; bash /tmp/probe.sh 2>&1`;
+  // The tty reads one canonical line: past 4096 bytes the extra input is
+  // dropped, so a long script arrives truncated and never runs.  gzip keeps
+  // the encoded line short enough to survive.
+  const b64 = zlib.gzipSync(Buffer.from(script, 'utf8')).toString('base64');
+  const cmd = `echo ${b64} | base64 -d | gzip -d > /tmp/probe.sh; bash /tmp/probe.sh 2>&1`;
 
   return new Promise((resolve) => {
     let out = '';
@@ -96,15 +100,19 @@ async function main() {
   const ideId = process.env.JUICEMIND_IDE_ID;
   if (!token || !ideId) throw new Error('set JUICEMIND_TOKEN and JUICEMIND_IDE_ID');
   let n = 1;
+  let timeoutMs = 90000;
   let rest = process.argv.slice(2);
   if (rest[0] === '--multi') { n = parseInt(rest[1], 10); rest = rest.slice(2); }
+  // Unpacking the debs and starting the desktop takes longer than a
+  // one-line probe; --timeout raises the ceiling.
+  if (rest[0] === '--timeout') { timeoutMs = parseInt(rest[1], 10); rest = rest.slice(2); }
   const commands = rest[0] === '--file'
     ? fs.readFileSync(rest[1], 'utf8').split('\n')
     : rest;
 
   const outs = await Promise.all(
     Array.from({ length: n }, async () =>
-      run({ ticket: await mint(ideId, token), ideId, commands, timeoutMs: 90000 })),
+      run({ ticket: await mint(ideId, token), ideId, commands, timeoutMs })),
   );
   outs.forEach((o, i) => {
     process.stdout.write(n > 1 ? `\n===== container ${i} =====\n${o}\n` : o);
