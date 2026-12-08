@@ -1,0 +1,29 @@
+{
+  "name": "dejuice",
+  "version": "1.0.0",
+  "description": "Black-box research on JuiceMind (own account only). Mapping API surface for automation.",
+  "main": "index.js",
+  "directories": {
+    "lib": "lib"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sectersion/dejuice.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/sectersion/dejuice/issues"
+  },
+  "homepage": "https://github.com/sectersion/dejuice#readme",
+  "dependencies": {
+    "@codemirror/state": "^6.7.6",
+    "node-fetch": "^2.7.0",
+    "ws": "^8.23.1"
+  }
+}

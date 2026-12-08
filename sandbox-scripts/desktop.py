@@ -1,82 +1,165 @@
-"""JuiceMind graphics-container desktop bootstrap (v6).
+"""JuiceMind graphics-container desktop.
 
-Root causes confirmed from live bwrap line:
-- `--ro-bind /root/.fluxbox/apps-maximized /root/.fluxbox/apps`
-- `--ro-bind /root/.fluxbox/init /root/.fluxbox/init`
-Both are read-only bind-mounts -> EROFS / "Device or resource busy" forever.
-Fix stays: `fluxbox -rc /tmp/fb/init` (tmpfs, writable).
+The container's own fluxbox is locked to a kiosk config: /root/.fluxbox/init and
+/root/.fluxbox/apps are read-only bind mounts (toolbar off, deco NONE, every
+window force-maximized), and killing fluxbox tears down the whole X server --
+which kills the runner and the VNC stream with it. So the desktop is built the
+only way that survives: a Tk menubar the window manager does not manage
+(override-redirect, kept on top) plus a root background, on the platform's
+display :1.
 
-v6 changes vs v5:
-- no `ss` (not installed, killed probe), no pkill race guesswork
-- verify X with xdpyinfo before AND after pkill
-- 3s wait, log fluxbox stderr to /tmp/fb/fluxbox.log
-- single-run desktop: rc + menu + xterm + keepalive
+Run as main.py in the graphics container; it holds the session open so the
+display panel keeps streaming.
 """
 import os
 import subprocess
 import time
+import tkinter as tk
 
 DISPLAY = ":1"
-FB = "/tmp/fb"
-env = os.environ.copy()
-env["DISPLAY"] = DISPLAY
+WIDTH, BAR_H = 1280, 26
+BG = "#1f2a36"
+FG = "#d7e0ea"
+ACCENT = "#3c5668"
+
+os.environ["DISPLAY"] = DISPLAY
+ENV = os.environ.copy()
+
+ROOT = None      # the menubar window, set in main()
+OVERLAY = []     # extra override-redirect windows kept on top
 
 
-def run(cmd, timeout=8):
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
-        print("$", " ".join(cmd), "->", r.returncode, (r.stdout or "")[:400])
-        if r.stderr:
-            print("  stderr:", r.stderr[:400])
-        return r
-    except Exception as e:
-        print("ERR", cmd, e)
-        return None
+def spawn(*cmd):
+    subprocess.Popen(cmd, env=ENV)
 
 
-def write(path, text):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        f.write(text)
-    print("wrote", path)
+def set_background(color):
+    spawn("xsetroot", "-solid", color)
+
+
+def restore_pointer():
+    # The kiosk rootCommand maps the pointer away ("pointer = 1 99 3").
+    spawn("xmodmap", "-e", "pointer = 1 2 3")
+
+
+def terminal():
+    spawn("xterm", "-bg", "#0d1117", "-fg", "#c9d1d9", "-fa", "Monospace", "-fs", "11")
+
+
+def list_windows():
+    """Menu entry that shows the WM's window list in a terminal.
+
+    -hold: without it the xterm unmaps the moment the command finishes, so
+    the list flashes for a frame and is gone.
+    """
+    spawn("xterm", "-hold", "-e", "sh", "-c", "wmctrl -l; echo; echo '--- done ---'")
+
+
+def clock_window():
+    """Display menu entry: a big clock.
+
+    xclock is not in the image, so draw it with Tk. Override-redirect, or the
+    kiosk fluxbox apps file force-maximizes it to the whole screen.
+    """
+    win = tk.Toplevel(ROOT)
+    win.overrideredirect(True)
+    win.geometry("260x110+1000+120")
+    lbl = tk.Label(win, text="", bg=BG, fg=FG, font=("Monospace", 34))
+    lbl.pack(fill="both", expand=True)
+
+    def dismiss(e=None):
+        if win in OVERLAY:
+            OVERLAY.remove(win)
+        win.destroy()
+
+    lbl.bind("<Button-1>", dismiss)
+
+    def tick():
+        lbl.config(text=time.strftime("%H:%M:%S"))
+        win.after(500, tick)
+
+    tick()
+    OVERLAY.append(win)
+
+
+def about():
+    spawn("xmessage", "-bg", BG, "-fg", FG, "-buttons", "OK",
+          "-center", "JuiceMind sandbox desktop\ntkinter menubar on display :1")
+
+
+MENUS = [
+    ("JuiceMind", [("About", about), ("Quit desktop", None)]),
+    ("Terminal", [("New terminal", terminal)]),
+    ("Display", [("Clock", clock_window),
+                 ("Background: slate", lambda: set_background("#1f2a36")),
+                 ("Background: teal", lambda: set_background("#123a3a")),
+                 ("Background: wine", lambda: set_background("#3a1f2a"))]),
+    ("Windows", [("Window list", list_windows)]),
+]
+
+
+def build_bar(root):
+    bar = tk.Frame(root, bg=BG)
+    bar.pack(fill="x")
+
+    for title, entries in MENUS:
+        btn = tk.Button(bar, text=title, bg=BG, fg=FG, activebackground=ACCENT,
+                        activeforeground="#ffffff", relief="flat", bd=0,
+                        padx=12, pady=3, highlightthickness=0, cursor="hand2")
+        btn.pack(side="left")
+        menu = tk.Menu(bar, tearoff=0, bg=ACCENT, fg=FG, activebackground="#5c7a99",
+                       activeforeground="#ffffff", bd=0)
+        for label, cmd in entries:
+            menu.add_command(label=label,
+                             command=cmd or (lambda: root.destroy()))
+        # Post on release, not press: a press-popped menu is dismissed by the same
+        # button's release, so the popup never survives long enough to be clicked.
+        btn.bind("<Button-1>", lambda e: "break")
+        btn.bind("<ButtonRelease-1>",
+                 lambda e, m=menu: (m.tk_popup(e.x_root, e.y_root + BAR_H),
+                                    m.grab_set()))
+
+    clock = tk.Label(bar, text="", bg=BG, fg=FG, anchor="e")
+    clock.pack(side="right", fill="x", expand=True, padx=12)
+
+    def tick():
+        clock.config(text=time.strftime("%H:%M:%S"))
+        root.after(1000, tick)
+
+    tick()
+    return bar
 
 
 def main():
-    write(os.path.join(FB, "init"), """session.screen0.placement: TopLeft
-session.screen0.focusNewWindows: true
-session.screen0.defaultDeco: NORMAL
-session.screen0.focusModel: ClickToFocus
-session.screen0.autoRaise: false
-session.screen0.fullMaximization: False
-session.screen0.workspaces: 4
-session.screen0.toolbar.visible: true
-session.screen0.toolbar.enabled: true
-session.screen0.toolbar.autoHide: false
-session.screen0.toolbar.placement: BottomCenter
-session.screen0.toolbar.widthPercent: 100
-session.appsFile: /tmp/fb/apps
-session.menuFile: /tmp/fb/menu
-session.keyFile: /tmp/fb/keys
-""")
-    write(os.path.join(FB, "menu"), "[begin] (Fluxbox)\n  [exec] (xterm) {xterm} <>\n  [workspaces] (Workspaces)\n  [reconfig] (Reconfigure)\n  [restart] (Restart)\n[end]\n")
-    write(os.path.join(FB, "apps"), "")
-    write(os.path.join(FB, "keys"), "Mod1 Tab :NextWindow\n")
-    run(["xdpyinfo"])
-    run(["pgrep", "-a", "fluxbox"])
-    run(["pkill", "fluxbox"])
-    time.sleep(3)
-    run(["xdpyinfo"])
-    log = open("/tmp/fb/fluxbox.log", "w")
-    subprocess.Popen(["fluxbox", "-rc", os.path.join(FB, "init"),
-                      "-display", DISPLAY], env=env, stdout=log, stderr=subprocess.STDOUT)
-    time.sleep(3)
-    run(["pgrep", "-a", "fluxbox"])
-    run(["cat", "/tmp/fb/fluxbox.log"])
-    run(["xsetroot", "-solid", "#2e6b9e"])
-    subprocess.Popen(["xterm"], env=env)
-    print("desktop v6 up")
-    while True:
-        time.sleep(10)
+    set_background(BG)
+    restore_pointer()
+
+    try:
+        root = tk.Tk()
+    except Exception as e:  # no X / no Tk -> keep the session alive anyway
+        print("tk failed:", e)
+        while True:
+            time.sleep(10)
+
+    global ROOT
+    ROOT = root
+    root.overrideredirect(True)  # the WM never touches us: no maximize, no deco
+    root.geometry(f"{WIDTH}x{BAR_H}+0+0")
+    root.configure(bg=BG)
+    build_bar(root)
+    root.update_idletasks()
+
+    def keep_on_top():
+        # Override-redirect windows ignore _NET_WM_STATE_ABOVE, so raise directly.
+        for w in [root] + list(OVERLAY):
+            try:
+                w.lift()
+            except Exception:
+                pass
+        root.after(500, keep_on_top)
+
+    keep_on_top()
+    root.mainloop()
 
 
 if __name__ == "__main__":
