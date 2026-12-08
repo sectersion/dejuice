@@ -87,6 +87,9 @@
       const body = buf.slice(hit + 8, hit + 8 + size);
       const flags = ((body[0] << 24) | (body[1] << 16) | (body[2] << 8) | body[3]) >>> 0;
       const action = (flags >>> 24) & 0xff;
+      // a "03 00 00 00" sitting in the framebuffer's pixels with a
+      // negative-looking length after it is not a clipboard message
+      if (action === 0 || size > (1 << 20)) { i = hit + 1; continue; }
       tap.ext.push({
         t: Date.now(),
         off: hit,
