@@ -26,6 +26,9 @@ around.
      and the spec needs <DefaultAppDirs/> or garcon scans no app dir at all.
  11. The themes path fits, and the deb supplies the Default theme.
  12. A literal that is a prefix of a longer string is never patched.
+ 13. xfwm4's settings channel is well-formed, names a theme the deb ships,
+     and turns the compositor off (with it on, xfwm4 repaints the root
+     window and the desktop background is lost).
 
 Run: python sandbox-scripts/check_xfce.py
 """
@@ -406,9 +409,44 @@ with tempfile.TemporaryDirectory() as tmp:
     if fake.read_bytes() != original:
         errors.append("patch changed a merged string")
 
+# 13. xfwm4's settings channel
+#
+#     The theme and the compositor flag both have to be in the channel
+#     before xfwm4 starts, and the theme has to be one the deb ships.
+#     The compositor has to be off: with it on, xfwm4 owns the root window
+#     and repaints it, so the desktop background is a black void.
+try:
+    wm_channel = ET.fromstring(xfce.XFWm4_PROFILE)
+    if wm_channel.tag != "channel" or wm_channel.get("name") != "xfwm4":
+        errors.append("the xfwm4 profile is not an xfwm4 channel")
+    props = {p.get("name"): p.get("value")
+             for p in wm_channel.iter("property")
+             if p.get("type") == "string"}
+    if props.get("/general/theme") != xfce.THEME:
+        errors.append("the xfwm4 profile does not set /general/theme to %r"
+                      % xfce.THEME)
+    bools = {p.get("name"): p.get("value")
+             for p in wm_channel.iter("property")
+             if p.get("type") == "bool"}
+    if bools.get("/general/use_compositing") != "false":
+        errors.append("the xfwm4 profile leaves the compositor on -- xfwm4 "
+                      "repaints the root window and the background is lost")
+except ET.ParseError as e:
+    errors.append("the xfwm4 profile is not valid XML: %s" % e)
+
+try:
+    deb = tarball_deb("xfwm4")
+    if deb is not None:
+        names = deb_names(deb)
+        if "./usr/share/themes/%s/xfwm4/themerc" % xfce.THEME not in names:
+            errors.append("the deb ships no %s theme -- xfwm4 would fall back"
+                          % xfce.THEME)
+except Exception as e:                        # noqa: BLE001 - report, do not crash
+    errors.append("could not check the deb's themes: %s" % e)
+
 if errors:
     print("FAIL")
     for e in errors:
         print("  -", e)
     sys.exit(1)
-print("ok: xfce.py passes 12 static checks")
+print("ok: xfce.py passes 13 static checks")

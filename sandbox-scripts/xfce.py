@@ -68,6 +68,25 @@ THEME_LINK = PREFIX + "/th"
 # nicer one and setting it proves the patched path is the one being read.
 THEME = "Daloa"
 
+# xfwm4's own settings channel.  We write it into xfconf's store the same
+# way we write the panel's, and for the same reason: asking the running
+# xfwm4 for a property races its startup, and it loses.
+#
+# Two properties matter here:
+#
+#   /general/theme            the decoration theme, read at startup.
+#   /general/use_compositing  off.  With the compositor on, xfwm4 owns the
+#                             root window and repaints it, so xsetroot's
+#                             colour is discarded and the desktop is a black
+#                             void.  We have no xfdesktop to draw a
+#                             wallpaper, so the root is ours to paint.
+XFWm4_PROFILE = """<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfwm4" version="1.0">
+  <property name="/general/theme" type="string" value="%s"/>
+  <property name="/general/use_compositing" type="bool" value="false"/>
+</channel>
+""" % THEME
+
 # Where xfce4-panel looks for its plugins.  The panel scans a directory of
 # *.desktop descriptors and loads each module from a library directory; both
 # are absolute /usr paths in a read-only /usr, so every lookup misses and the
@@ -309,6 +328,24 @@ def write_panel_profile(path=None):
     return path
 
 
+def write_xfwm4_profile(path=None):
+    """Install xfwm4's settings into xfconf's per-channel store.
+
+    xfconfd reads a channel's XML out of that directory the first time
+    anything asks the channel for a property, so writing the file before
+    xfwm4 starts is how we hand it its settings.
+
+    Asking the running WM with xfconf-query does not work: xfwm4 creates
+    the channel with its own defaults when it starts, so a -s that lands
+    first is overwritten by the WM's startup write.  (We lost an hour to
+    that: the theme read back as "Default" no matter what we set.)
+    """
+    path = path or (CONFIG_HOME + "/xfce4/xfconf/xfce-perchannel-xml/"
+                    "xfwm4.xml")
+    write_text(path, XFWm4_PROFILE)
+    return path
+
+
 def write_menu():
     """A menu spec and three applications, so the Applications menu is not empty.
 
@@ -355,6 +392,7 @@ def main(after_start=None):
     print("panel paths patched: %d occurrence(s)" % patch_panel_paths())
     stage_panel_files()
     write_panel_profile()
+    write_xfwm4_profile()
     write_menu()
 
     start_dbus()
@@ -367,20 +405,19 @@ def main(after_start=None):
         server.terminate()
         return 1
 
-    # Paint the root window, or the desktop is a black void behind the
-    # windows.  xsetroot is in the image; the nested display has no WM yet
-    # and no wallpaper of its own.
-    spawn_env("xsetroot", "-solid", "#2b3648",
-              env=dict(ENV, DISPLAY=NEST_DISPLAY))
-
     wm = spawn_env(PREFIX + "/usr/bin/xfwm4", "--display", NEST_DISPLAY)
     if not wait_for(lambda: wm.poll() is None, timeout=5.0):
         print("xfwm4 died -- check that xfconfd owns org.xfce.Xfconf")
         return 1
 
-    # Ask for the theme now that the channel exists.  xfwm4 re-themes live,
-    # so this repaints the decorations of the windows already up.
-    spawn_env("xfconf-query", "-c", "xfwm4", "-p", "/general/theme", "-s", THEME)
+    # Paint the root window, or the desktop is a black void behind the
+    # windows.  xsetroot is in the image; the nested display has no
+    # wallpaper daemon of its own.  This has to come *after* xfwm4: the
+    # compositor repaints the root window, and a colour set before it
+    # starts is thrown away.  (The compositor is off in XFWm4_PROFILE, so
+    # the colour we set here sticks.)
+    spawn_env("xsetroot", "-solid", "#2b3648",
+              env=dict(ENV, DISPLAY=NEST_DISPLAY))
 
     panel_env = dict(ENV, DISPLAY=NEST_DISPLAY)
     spawn_env(PANEL_BIN, env=panel_env)
