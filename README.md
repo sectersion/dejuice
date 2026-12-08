@@ -145,6 +145,15 @@ Two findings from this are worth their own lines, because both fail *silently*:
 The result is a desktop that behaves like one — the menu launches an `xterm` on the nested server,
 `xfwm4` decorates it with the Daloa theme, the tasklist grows a window button:
 
+![a terminal, opened from the Applications menu and typed into, over VNC](research/img/nested-typed.png)
+
+That screenshot is the browser's own canvas: the Applications button was clicked, the garcon menu
+opened, **Terminal** was clicked, and `echo VNCKEY-42` was typed — all through synthetic events on
+the VNC canvas. Two things make that possible and both are counter-intuitive: the RFB client
+wants the full `pointerdown`/`pointerup` + `mousedown`/`mouseup`/`click` set, and the canvas is a
+**1:1 crop** of the framebuffer anchored at the bottom-left, not a scaled copy — so a click at
+canvas `(x, y)` is a click at native `(x, y + 316)`.
+
 ```console
 $ python sandbox-scripts/check_xfce.py
 real xfwm4: patched 2 occurrence(s), 424616 bytes

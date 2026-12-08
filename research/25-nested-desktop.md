@@ -46,7 +46,9 @@ vncviewer -display :1 -geometry 1280x728 localhost:5902             # :2 shown a
 
 Now you own `:2`: your own window manager, your own panel, your own session bus. The platform's
 kiosk fluxbox only has to keep one window alive, and it force-maximizes it, so the nested screen
-lands **pixel-for-pixel** on the canvas — 1280×728 native, `1440px × 819px` in CSS, scale 1.125.
+lands **pixel-for-pixel** on the canvas — 1280×728 native, `1440px × 819px` in CSS, scale 1.125,
+when the canvas is big enough to hold it (see "driving the canvas" for what happens when it is
+not).
 
 The cost is one thing: everything you run has to be *installed*, and the sandbox has no `apt`.
 
@@ -467,24 +469,44 @@ The first is loud — garcon raises a dialog with the exact filename it wanted. 
 
 ## Driving the canvas from the browser
 
-**verified** — the browser side is a single `<canvas>`; the coordinates it reports are *client*
-coordinates, the VNC server expects *native* pixels, and the canvas is scaled:
+**verified** — the sandbox page holds **five** canvases: four are the plain runner's terminal
+screens, the fifth is the graphics runner's RFB framebuffer.
 
-```
-canvas.width  = 1280, canvas.height = 728      (the VNC framebuffer)
-canvas.style  = 1440px × 819px                 (the CSS size)
-getBoundingClientRect() = (0, 41, 1440, 819)
-scale = rect.width / canvas.width = 1440 / 1280 = 1.125
+```js
+[...document.querySelectorAll('canvas')].map(c => [c.width, c.height, c.getBoundingClientRect()])
+// [784, 396] x4   <- the four plain-runner terminals
+// [799, 412]      <- the graphics canvas, rect (800, 559, 799, 412)
 ```
 
-So a native pixel `(nx, ny)` is at client `(41 + ny × 1.125)`-ish; the panel's Applications button
-sits at native `(6…120, 701…727)` — the bottom 26 rows of the screen.
+The graphics canvas is **not** a scaled copy of the 1280×728 framebuffer — it is a **1:1 crop** of
+it, anchored at the **bottom-left**. Proof, by comparing the headless native screenshot with the
+browser's own canvas, pixel for pixel:
+
+| landmark | native `:2` (1280×728) | browser canvas (799×412) |
+|---|---|---|
+| panel's top row | 701 | 385 |
+| xterm's right border column | 733 | 733 |
+| colour at that border | `(22,46,74)` | `(22,46,74)` |
+
+Same column, and the same pixel **316 rows further up**: `native_y = canvas_y + 316`,
+`native_x = canvas_x`. The rule is `sx = 0`, `sy = framebuffer_h - canvas_h` — anchored
+bottom-left. A canvas as big as the framebuffer (1280×728, which is what the page used at first:
+CSS `1440px × 819px`, scale 1.125) therefore shows *all* of it, and a smaller one shows a window
+into the bottom-left corner.
+
+So a canvas pixel becomes a click at:
+
+```js
+const r = canvas.getBoundingClientRect();
+const clientX = r.left + canvasX;
+const clientY = r.top  + canvasY;
+```
 
 Synthetic events work, and they must be the full set (the RFB client listens for `pointerdown`/`pointerup`
 and the toolkit wants `mousedown`/`mouseup`/`click`):
 
 ```js
-const c = document.querySelectorAll('canvas')[4];   // the graphics canvas
+const c = [...document.querySelectorAll('canvas')].pop();   // the graphics canvas
 const o = {clientX, clientY, button: 0, buttons: 1, pointerId: 1,
             isPrimary: true, bubbles: true, cancelable: true, pointerType: 'mouse'};
 c.dispatchEvent(new PointerEvent('pointermove', o));
@@ -495,14 +517,17 @@ c.dispatchEvent(new MouseEvent('mouseup',   {...o, buttons: 0}));
 c.dispatchEvent(new MouseEvent('click',     {...o, buttons: 0}));
 ```
 
-Keyboard works the same way, with `keydown`/`keypress`/`keyup` on the canvas.
+Keyboard works the same way, with `keydown`/`keypress`/`keyup` on the canvas — **verified**, see
+"the menu works over the wire" below.
 
 To find *what* to click, read the canvas back — it has a 2D context, so `getImageData` works and a
 row profile of the framebuffer shows exactly which rows are lit:
 
 ```js
 const d = ctx.getImageData(0, 0, c.width, c.height).data;
-// rows 701..727 are the panel; 568..688 is the open menu; text rows 578, 603, 630, 653, 680
+// canvas rows 385..411 are the panel; 250..383 is the open menu;
+// the five menu labels are on canvas rows 262, 287, 314, 337, 364
+// (native 578, 603, 630, 653, 680)
 ```
 
 That is how the menu item positions below were found, rather than by guessing pixels.
@@ -539,6 +564,8 @@ open on it. The window carries the **Daloa** decorations (the theme the channel 
 the panel below carries the Applications menu, the tasklist button for the `xterm`, the pager and
 the clock, and the root window is `#2b3648` rather than black:
 
+![the nested desktop, captured headlessly from :2](img/nested-native.png)
+
 ```
 +---------------------------------------------------------------+
 | +---------------- xterm ----------------+                     |
@@ -558,6 +585,41 @@ $ wmctrl -l
 0x0060000c  0 JuiceMind xterm
 ```
 
+## The menu works over the wire
+
+**verified** — the point of all of the above is that a *human* can use it. Driven from the browser's
+own console with synthetic events on the graphics canvas, the whole thing works end to end.
+
+**1. Click "Applications" on the panel.** The button's label sits on canvas rows 386..410, columns
+6..98, so the click is at canvas `(52, 398)` → client `(852, 957)`.
+
+![the Applications menu open over VNC](img/nested-menu.png)
+
+The menu is garcon's, with the five entries listed above — including the two that came from the
+image's own `/usr/share/applications`.
+
+**2. Click "Terminal".** Its label is on canvas rows 287..297, so the click is at canvas
+`(35, 291)` → client `(835, 850)`.
+
+![an xterm opened from the menu](img/nested-terminal.png)
+
+An `xterm` opens **on the nested display**, decorated by `xfwm4` (the Daloa title bar with the
+shade/minimise/maximise/close buttons), and the panel's tasklist grows a second button for it.
+Nothing about this was faked: the menu item ran a `.desktop` file, which spawned `xterm` on `:2`.
+
+**3. Type into it.** `keydown`/`keypress`/`keyup` on the canvas, and the shell answers:
+
+![a command typed over VNC](img/nested-typed.png)
+
+```
+bash-5.1$ echo VNCKEY-42
+VNCKEY-42
+bash-5.1$
+```
+
+So the chain is closed in both directions: **canvas → RFB → Xtigervnc `:2` → xfwm4 → xterm → bash**
+for input, and **bash → xterm → xfwm4 → `:2` → Xtigervnc → websockify → RFB → canvas** for output.
+
 ## Reproduce
 
 ```bash
@@ -568,7 +630,9 @@ cp sandbox-scripts/xfce.py .work/xfce-upload.py
 node .work/upload.js .work/xfce-upload.py main.py
 # 3. the static check, which needs no container
 python sandbox-scripts/check_xfce.py
-# 4. Run in the browser, then drive the canvas
+# 4. Run in the browser, then drive the canvas:
+#    click the Applications button, click Terminal, type into the xterm
+#    (the click coordinates are in "the menu works over the wire" above)
 ```
 
 The check is the important part, because four of the bugs above are static mistakes that fail
@@ -622,6 +686,10 @@ which ends with the pixel sample, the `xfconf-query` reads and a base64 PNG of t
   retry, so a WM that starts first keeps its built-in defaults for good.
 - **Each runner connection is a fresh container.** `/opt/xfce`, the display and
   `$XDG_CONFIG_HOME` do not survive between runs; only the project directory does.
+- **The graphics canvas is a 1:1 crop, not a scale.** It renders the framebuffer anchored at the
+  bottom-left (`sy = H - canvas_h`), so a canvas smaller than 1280×728 shows only part of the
+  desktop — and a click at canvas `(x, y)` is a click at native `(x, y + 316)`. Add the canvas's
+  `getBoundingClientRect()` offset to get client coordinates.
 
 ## Open questions
 
