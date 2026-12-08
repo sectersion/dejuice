@@ -46,6 +46,9 @@
     return u;
   };
 
+  // the chunks are {t, b} records, so the bytes have to come out of them first
+  const flat = (dir) => concat(tap[dir].map((c) => Uint8Array.from(c.b)));
+
   // The extended clipboard: a ServerCutText (type 3) whose length word is
   // negative.  The length is big-endian, so the first byte is 0xff and the
   // payload is |len| bytes: the flags word (4) and, for a provide, the
@@ -57,8 +60,16 @@
     0x08: 'notify', 0x10: 'provide',
   };
 
+  // the action byte is a bitmask: a "caps" announcement carries every bit
+  const actionNames = (action) => {
+    const names = Object.keys(ACTIONS)
+      .map((k) => (action & Number(k) ? ACTIONS[k] : null))
+      .filter(Boolean);
+    return names.join('+') || ('action 0x' + action.toString(16));
+  };
+
   const scan = () => {
-    const buf = concat(tap.in);
+    const buf = flat('in');
     let i = tap.scanFrom;
     while (i + 8 <= buf.length) {
       let hit = -1;
@@ -80,7 +91,7 @@
         t: Date.now(),
         off: hit,
         action: action,
-        name: ACTIONS[action] || 'unknown',
+        name: actionNames(action),
         formats: flags & 0xffff,
         size: size,
         payload: toB64(body),
@@ -122,8 +133,8 @@
   Object.assign(window.WebSocket, WebSocket);
 
   tap.dump = () => ({
-    out: toB64(concat(tap.out.map((c) => Uint8Array.from(c.b)))),
-    in: toB64(concat(tap.in.map((c) => Uint8Array.from(c.b)))),
+    out: toB64(flat('out')),
+    in: toB64(flat('in')),
     ext: tap.ext,
   });
 })();

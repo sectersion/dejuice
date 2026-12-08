@@ -31,6 +31,13 @@ ACTIONS = {0x01: "caps", 0x02: "request", 0x04: "peek",
 FORMATS = {0x0001: "utf8", 0x0002: "rtf", 0x0004: "html",
            0x0008: "dib", 0x0010: "files"}
 
+
+def action_names(action):
+    """The action byte is a bitmask and upstream tests the bits in order, so
+    a "caps" announcement carries every bit set (0x1f)."""
+    names = [name for bit, name in ACTIONS.items() if action & bit]
+    return "+".join(names) or "action 0x%02x" % action
+
 # The platform uses two message types of its own, both 10 bytes long: 0x96
 # carries a full-screen update request (1280x728) and 0xf8 repeats.  The
 # payload layout of both is not identified yet.
@@ -103,8 +110,7 @@ def parse_client(b):
                 flags = u32(b, i + 8)
                 out.append(("ClientCutText",
                             "extended %s, formats %s, %d bytes"
-                            % (ACTIONS.get((flags >> 24) & 0xff, "action 0x%02x"
-                                           % ((flags >> 24) & 0xff)),
+                            % (action_names((flags >> 24) & 0xff),
                                format_names(flags & 0xffff), size)))
                 i += 8 + size
             else:
@@ -149,18 +155,25 @@ def scan_extended(b, direction="server"):
             i += 1
             continue
         size = -ln
-        if size < 4 or i + 8 + size > len(b):
+        if size < 4 or size > (1 << 20) or i + 8 + size > len(b):
             i += 1
             continue
         flags = u32(b, i + 8)
         action = (flags >> 24) & 0xff
+        if action == 0:
+            # not a clipboard message: a "03 00 00 00" that happens to sit in
+            # the framebuffer's pixels with a negative-looking length after it
+            i += 1
+            continue
         hit = {
             "offset": i,
-            "action": ACTIONS.get(action, "action 0x%02x" % action),
+            "action": action_names(action),
             "formats": format_names(flags & 0xffff),
             "size": size,
         }
-        if action == 0x10:                              # provide
+        # upstream reads the caps branch first, so a caps message (whose
+        # action byte has every bit set) is not a provide
+        if action & 0x10 and not action & 0x01:
             hit["clipboard"] = inflate_clipboard(b[i + 12:i + 8 + size])
         hits.append(hit)
         i += 8 + size
