@@ -630,6 +630,12 @@ dimensions:    795x561 pixels (210x148 millimeters)
 
 That is fine on its own. The trouble is what was inside that screen.
 
+The client's own stream says so directly. Tapping the RFB bytes shows the browser sending
+`fb 00 03 1b 02 31 01 00` — **SetDesktopSize** (message type 251), width 0x031b = 795, height
+0x0231 = 561, one screen. The platform's own opcode `0x96` carries the same two numbers a few
+bytes later. So the canvas is not *displaying* a scaled screen; it is *asking for* that screen, and
+the X server is being resized to fit the canvas it was asked for.
+
 ### The chain, end to end
 
 ```
@@ -1190,7 +1196,7 @@ empty" is therefore not evidence that the server withheld anything.
   `xfce.py` re-publishes when `xsel` exits (it exits when it loses the selection), but it does not
   re-announce on a timer.
 
-### What is not closed yet
+### Watching the platform's own client do it
 
 Earlier sessions instrumented the RFB stream directly, and the IDE's display component was not
 mounted in them: the browser's RFB client never sent its version string and the stream stopped
@@ -1198,13 +1204,80 @@ after `RFB 003.008\n` — the first frame arrived, the handshake did not continu
 
 That is no longer the state of the world. With the graphics path working (see "the canvas's size is
 the screen's size"), the platform's own client *is* connected to `:1` and *is* speaking RFB to it;
-the canvas is a live view of the display, and the menu opens when it is clicked. What has not been
-done is to **watch the platform's own JavaScript drive the extended-clipboard exchange** — its
-`caps`, its `request`, and the `provide` that follows — with our own selection on the clipboard.
+the canvas is a live view of the display, and the menu opens when it is clicked. The extended
+clipboard was still missing: what had not been done was to **watch the platform's own JavaScript
+drive the exchange** — its `caps`, its `request`, and the `provide` that follows — with our own
+selection on the clipboard.
 
-The protocol is closed: the bytes above are the platform's client's bytes, and the server answers
-them exactly as it answers the platform's. What is missing is the observation of the platform's
-client doing it, in the browser, rather than our re-implementation doing it on the side.
+**It has now been done.** The browser's websocket carries the RFB bytes as JSON frames
+(`{"type":"VNC_DATA","data":"<base64>"}`), so wrapping `window.WebSocket` is enough to keep both
+directions of the stream; `tools/rfb-tap.js` is that wrapper, and `tools/rfb-decode.py` decodes
+what it keeps. Install the tap as the page's `initScript`, reload the IDE, and the exchange
+happens in the first two seconds — no user action, no clipboard click, nothing to set up.
+
+The whole conversation, from one session. The times are milliseconds after the websocket opened;
+the two caps are simultaneous to within the clock's jitter, so they are listed in the order they
+caused each other:
+
+| at | direction | bytes | what |
+|---|---|---|---|
+| +320 ms | client → server | `06 00 00 00 ff ff ff f8 1f 00 00 01 00 00 00 00` | **caps** — all five actions, utf8, size 0 |
+| +319 ms | server → client | `03 00 00 00 ff ff ff f8 1f 00 00 01 00 00 00 00` | the server's **caps** answer, byte-identical |
+| +2118 ms | server → client | `03 00 00 00 ff ff ff fc 08 00 00 01` | **notify** — the clipboard changed |
+| +2118 ms | client → server | `06 00 00 00 ff ff ff fc 02 00 00 01` | **request** — "give me the utf8 text" |
+| +2197 ms | server → client | `03 00 00 00 ff ff ff c6 10 00 00 01 78 9c …` | **provide** — the deflated text |
+
+So the order the protocol predicts is the order the browser does it: caps are exchanged, the
+server announces the change with a notify, the browser asks for the text, and the server pushes it
+79 ms later. The whole exchange is over in two seconds.
+
+**And the text it pushes is ours.** The provide's zlib stream inflates to
+
+```
+00 00 00 2a  "JuiceMind XFCE nested desktop is up on :2"  00
+```
+
+— a u32 length of 42, the string our own `xfce.py` publishes on `:1`, and the NUL terminator that
+the length counts. The browser's client did not have to be pushed; it asked, the server answered
+with the selection we put on the X server, and the extended clipboard is closed end to end.
+
+**Every integer in that exchange is big-endian**, including the length word and the flags word — a
+length of `ff ff ff f8` is −8 and `1f 00 00 01` is 0x1f000001. Reading them little-endian (as an
+earlier draft of the tap did) produces a length of −117440513 and a flags word of 0x100001f, and
+nothing decodes.
+
+**The action byte is a bitmask, and upstream reads the caps branch first.** A caps announcement
+carries *every* bit set (`0x1f`), so a decoder that treats the action as an equality test against
+`0x10` will try to inflate a caps message as if it were a provide — and fail, because the caps
+payload is a list of sizes, not a zlib stream.
+
+**The provide payload is zlib-deflated, and the stream is flushed rather than finished.** The
+capture ends `… 00 00 ff ff`, a sync flush: `zlib.decompress()` fails on it with *incomplete or
+truncated stream*, and a `zlib.decompressobj()` hands back what it has.
+
+Two things about the observation itself are worth keeping:
+
+- **The browser connects to the VNC server whether or not anything wants the clipboard.** The
+  exchange is a side effect of the page loading, not of the user pressing anything. It happens in
+  every session, which is why it can be missed by a probe that only looks after an action.
+- **The clipboard the server holds is the one on `:1`, not the nested one on `:2`.** Our script
+  owns the `CLIPBOARD` selection on the display the VNC server *is*; the nested desktop's own
+  selection is a different X server's business and never reaches the browser.
+
+### What the platform's client is not
+
+The browser is the RFB **client**; the platform's runner proxies to `Xtigervnc :1`, which is the
+server. So everything in this section is the *client's* half: what the browser asks for. The
+server's half — `Xtigervnc` reading the X selection and writing the deflate stream — is TigerVNC
+upstream, and the parts of it that matter here are quoted in
+[09-graphics-stack.md](09-graphics-stack.md).
+
+One consequence is worth stating because it is easy to get backwards: **the platform's browser
+client never pushes text to the container.** The *protocol* allows it — upstream's
+`SMsgReader::readExtendedClipboard` handles a client-side `clipboardProvide` and sets the
+selection on the server's X display — but the platform's client only ever sends `caps` and
+`request`. Text that goes the other way travels as the legacy `ClientCutText`, so if you want to
+type into the container, use that message or type at the X server.
 
 ## Reproduce
 
@@ -1228,6 +1301,51 @@ node tools/upload.js sandbox-scripts/diag-extclip.py main.py
 #    click the Applications button, click Terminal, type into the xterm
 #    (the click coordinates are in "the menu works over the wire" above)
 ```
+
+### Capturing the RFB stream
+
+The browser's websocket carries the RFB bytes as JSON frames, so the whole protocol is observable
+from the page itself — no proxy, no container access, nothing to install:
+
+```bash
+# 1. install the tap as the page's initScript and reload the IDE
+#    (tools/rfb-tap.js is the initScript verbatim; see the comment at its head)
+# 2. the exchange happens on its own, within two seconds of the reload:
+#    read window.__rfb.ext in the console — the caps, the notify and the provide
+# 3. or take the whole stream and decode it:
+#      window.__rfb.dump()  ->  save as .work/rfb-tap.json
+python tools/rfb-decode.py .work/rfb-tap.json
+python tools/rfb-decode.py --selftest
+```
+
+The decoder prints the client's messages in order and the server's extended-clipboard messages
+with the text they carry:
+
+```
+== client -> server (1884 bytes)
+  version                    RFB 003.008
+  security                   type 1
+  shared                     yes
+  SetPixelFormat             bpp 32 depth 24 big-endian 0 true-colour 1 max 255/255/255 shifts 0/8/16
+  SetEncodings               21: [1, 7, -260, 16, 21, 5, 2, 0, -26, -254, -223, -224, -258, -308, -309, -312, -313, -307, …]
+  FramebufferUpdateRequest   incremental 0, 1280x728 at 0,0
+  platform update request?   00 00 00 00 00 00 00 01 00
+  platform update request    01 00 00 00 00 05 00 02 d8
+  ClientCutText              extended caps+request+peek+notify+provide, formats utf8, 8 bytes
+  SetDesktopSize             795x561, flags 1, 0 screens
+  ClientCutText              extended request, formats utf8, 4 bytes
+== server -> client (125369 bytes)
+  caps+request+peek+notify+provide formats utf8, 8 bytes
+  notify   formats utf8, 4 bytes
+  provide  formats utf8, 58 bytes
+      clipboard: ['JuiceMind XFCE nested desktop is up on :2\x00']
+```
+
+The sequential walk of the client's stream goes off the rails after `SetDesktopSize` — the
+platform's own 10-byte opcodes are not standard RFB, so the grammar stops there. The extended
+messages are recovered by scanning for the marker instead of walking the grammar, which is why the
+`caps` and the `request` both appear in the output even though the walk has already lost its
+place.
 
 `tools/upload.js` writes **twice** on purpose: the file store (what the runner reads) and the
 collab doc (what the IDE and `fileOperations.getFile` read). Uploading only the store is why an
@@ -1325,6 +1443,14 @@ platform's bus instead of ours.
 
 ## Gotchas
 
+- **The extended clipboard's words are big-endian**, the length word and the flags word both. The
+  length is *negative* for an extended message and its magnitude is the number of bytes that
+  follow; the flags word has the action in its top byte and the formats in its low 16. Read
+  little-endian, `ff ff ff f8` becomes a length of −117440513 and nothing decodes.
+- **The action byte is a bitmask and upstream reads caps first.** A caps announcement carries
+  every bit set (`0x1f`), so a decoder that tests `action == 0x10` for a provide tries to inflate
+  a list of sizes as if it were a zlib stream. Upstream's own dispatch is `action & caps` first,
+  then `action == provide`.
 - **The file that runs is the file-store copy**, not the editor buffer
   ([24-graphics-desktop.md](24-graphics-desktop.md#the-file-that-runs-is-the-file-store-copy-not-the-editor-buffer)).
   Upload with the raw `/upload/file` route *and* write the collab doc, or the next run picks up the
@@ -1398,3 +1524,5 @@ platform's bus instead of ours.
 - [09-graphics-stack.md](09-graphics-stack.md) — the X/VNC/websockify chain the platform starts
 - [08-graphics.md](08-graphics.md) — the RFB stream multiplexed into the runner socket
 - [04-container.md](04-container.md) — the bwrap sandbox: read-only binds, uid 1000, tmpfs `/tmp`
+- `tools/rfb-tap.js` and `tools/rfb-decode.py` — the tap and the decoder that the clipboard
+  capture in this document was made with
