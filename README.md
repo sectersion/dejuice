@@ -1,4 +1,140 @@
 # dejuice
 
-Black-box research on JuiceMind (own account only). Mapping API surface for automation.
+Black-box research on **JuiceMind** — the cloud IDE at `play.juicemind.com` — done entirely from the
+outside, against **our own account only**: no credentials from anyone else, no scraping of other
+users' data, no modification of the platform.
 
+The goal is a map you can automate against. Today that map covers the HTTP surface, the WebSocket
+protocol, the sandbox container, the project file APIs, the concurrency and resource limits of the
+fleet — and a **working Linux desktop** running inside the graphics container, visible over the VNC
+connection in the browser.
+
+```
+research/   25 technical documents, one per subsystem, each marked verified / inferred
+lib/        small JS client for the API surface (mint, run, files, pool, shard)
+tools/      gshell.js — run shell scripts inside a real JuiceMind container
+sandbox-scripts/  code we actually run inside the sandbox (desktop.py, xterm.py)
+```
+
+## Scope and rules
+
+- **Own account only.** Every measurement comes from a sandbox we created; nothing here reads or
+  modifies another user's project.
+- **No token exfiltration.** Bearer tokens and refresh tokens stay in `.work/` (git-ignored) and are
+  never printed, committed or pasted into a document.
+- **No copied platform source.** The runner's behaviour is described from observation and from the
+  observable effects of its messages. `research/05-subrunner.md` deliberately describes behaviour
+  instead of reproducing the platform's source, and the file-store / collab documents in
+  `research/22-fileio.md` and `research/23-fileio-write.md` describe *protocols*, not code.
+- **Everything marked `verified` was observed.** `inferred` means reasoned from evidence but not
+  confirmed directly.
+
+## The system in one paragraph
+
+A browser click on **Run code** in `play.juicemind.com/sandbox/<ideId>` turns into a container
+running your file. The browser asks `ide.juicemind.com` for a short-lived ticket, opens a
+WebSocket to `code-runner.juicemind.com` (or `code-runner-graphics.juicemind.com` for GUI
+projects), and from then on the terminal is a JSON-framed WebSocket and the graphics projects get
+an RFB/VNC stream multiplexed into the same socket. The runner inside the container is a bubblewrap
+sandbox with no network egress; the file that runs is the **file-store** copy of the project, not
+the editor buffer. [13-full-system-map.md](research/13-full-system-map.md) is the top-level map.
+
+## Documentation
+
+### Orientation
+
+| Doc | What it answers |
+|---|---|
+| [00-api-surface.md](research/00-api-surface.md) | Every endpoint we have exercised, with exact method/path/query/body |
+| [01-initial-capture.md](research/01-initial-capture.md) | First pass over the web app: hosts, bootstrap requests, browser storage |
+| [13-full-system-map.md](research/13-full-system-map.md) | Top-level map: every host, who owns what, click → container |
+| [14-auth-flow.md](research/14-auth-flow.md) | Email + password → the token every JuiceMind API accepts |
+| [15-api-surface.md](research/15-api-surface.md) | Complete verified endpoint catalogue with error envelopes |
+| [16-runner-protocol.md](research/16-runner-protocol.md) | The WebSocket contract with the code runner, both directions |
+| [17-frontend-ide.md](research/17-frontend-ide.md) | The sandbox page: what it loads, what it calls, how to instrument it |
+
+### Running code
+
+| Doc | What it answers |
+|---|---|
+| [02-run-flow.md](research/02-run-flow.md) | The four steps from "Run" to "container executes our file", and the failure modes |
+| [03-ws-protocol.md](research/03-ws-protocol.md) | Terminal socket framing, close codes, the quirks that break naive clients |
+| [05-subrunner.md](research/05-subrunner.md) | What the in-container runner does, described behaviourally |
+| [06-mintticket.md](research/06-mintticket.md) | The one-call credential step: Firebase idToken → runner JWT |
+| [10-baseline.md](research/10-baseline.md) | Fact sheet for a *non-graphics* container: what it can and cannot do |
+| [24-graphics-desktop.md](research/24-graphics-desktop.md) | **A real desktop over VNC**: the kiosk fluxbox, the Tk menu-activation rule, five silent bugs |
+
+### Inside the container
+
+| Doc | What it answers |
+|---|---|
+| [04-container.md](research/04-container.md) | The bubblewrap sandbox: mounts, identity, limits, what the runner leaves in `/tmp` |
+| [07-filesystem.md](research/07-filesystem.md) | How a project's files are stored, versioned and synced |
+| [08-graphics.md](research/08-graphics.md) | The extra WS channel carrying the RFB stream; the handshake byte by byte |
+| [09-graphics-stack.md](research/09-graphics-stack.md) | The X/VNC/fluxbox/audio processes the platform starts for you |
+
+### Files, capacity, limits
+
+| Doc | What it answers |
+|---|---|
+| [12-fileio.md](research/12-fileio.md) | Every way to get bytes in and out of a project |
+| [22-fileio.md](research/22-fileio.md) | FileIO deep-dive: each route's exact semantics and quirks |
+| [23-fileio-write.md](research/23-fileio-write.md) | The one write path that actually changes file content, cracked |
+| [11-bench.md](research/11-bench.md) | What one container is worth in CPU and memory |
+| [18-concurrent-vms.md](research/18-concurrent-vms.md) | How many containers one account can hold at once, measured |
+| [19-fleet-ram.md](research/19-fleet-ram.md) | Per-container memory/CPU budget and the node pools behind them |
+| [20-fleet-deepdive.md](research/20-fleet-deepdive.md) | Host identity, container internals, how many hosts back a burst |
+| [21-sharding.md](research/21-sharding.md) | Per-project vs per-account throttling; spreading a burst over projects |
+
+## The desktop
+
+`sandbox-scripts/desktop.py` runs as `main.py` in a graphics container and puts a menubar on the
+VNC canvas:
+
+```
+JuiceMind | Terminal | Display | Windows                       01:56:21
+```
+
+Terminal → New terminal opens an xterm; Display → Clock opens a live clock; Windows → Window list
+shows the window list in a held terminal; About opens a dialog. The menubar is a Tk
+**override-redirect** window, so the platform's kiosk fluxbox cannot maximize, re-decorate or hide
+it — and the platform's X server and VNC relay are never touched, because `/opt/xstartup` ends with
+`wait $FLUXBOX_PID`: killing the window manager kills the display and the stream with it.
+
+The full recipe, the kiosk config verbatim and the five bugs that stood between "hello world" and
+a usable desktop are in [24-graphics-desktop.md](research/24-graphics-desktop.md).
+
+Two of those bugs are static mistakes that fail silently, so there is a check that does not need an
+X server:
+
+```console
+$ python sandbox-scripts/check_desktop.py
+ok: desktop.py passes 3 static checks
+```
+
+## Running the tooling
+
+```bash
+npm install                      # ws, and the few request helpers
+export JUICEMIND_TOKEN=<firebase id token>     # see research/14-auth-flow.md
+export JUICEMIND_IDE_ID=<your project uuid>
+
+node tools/gshell.js "echo hello" "DISPLAY=$DISPLAY"   # run a shell in a real container
+node tools/gshell.js --file probe.sh                   # run a script
+node tools/gshell.js --multi 3 --file probe.sh         # three independent containers
+node lib/cli.js run --ideId $JUICEMIND_IDE_ID --lang python
+```
+
+`tools/gshell.js` opens a graphics socket, writes a base64 blob to `/tmp/probe.sh` and runs it; the
+output is delimited by `<<<GSHELL_BEGIN>>>` / `<<<GSHELL_END>>>`. Each connection gets **its own
+container** (verified: distinct `/unixdir/<id>`, distinct pid 1), so nothing persists between runs.
+
+The token is a Firebase ID token for project `juicemind-a9d9e` and lasts an hour; the refresh
+procedure is in [24-graphics-desktop.md](research/24-graphics-desktop.md#refreshing-the-api-token).
+
+## Conventions
+
+- **verified** — directly observed, with the observation described.
+- **inferred** — reasoned from evidence; the reasoning is written out.
+- Dates are absolute (`2026-12-07`), never "yesterday".
+- Command transcripts are quoted verbatim; secrets are redacted.
